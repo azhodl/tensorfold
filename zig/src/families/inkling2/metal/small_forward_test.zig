@@ -169,6 +169,9 @@ pub fn buildSyntheticModel(gpa: std.mem.Allocator, device: mtl.Device, queue: mt
     m.checkpoint = ck.Checkpoint.init(gpa);
     errdefer m.checkpoint.deinit();
     m.expert_buffers = .empty;
+    m.tfq5_tables = null;
+    m.tfq5_layers = .empty;
+    m.tfq5_bytes = 0;
     errdefer {
         for (m.expert_buffers.items) |b| b.deinit();
         m.expert_buffers.deinit(gpa);

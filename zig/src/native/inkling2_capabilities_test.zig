@@ -14,3 +14,14 @@ test "Metal capabilities: inkling2_loop serves ModelOpt NVFP4, TFQ3, TFQ5 and ML
     };
     try std.testing.expect(found);
 }
+
+test "Metal capabilities: inkling2 Small serves TFQ5 and EXL3 weights" {
+    var found = false;
+    for (native_metal.families) |family| if (std.mem.eql(u8, family.model_type, "inkling2")) {
+        found = true;
+        try std.testing.expectEqual(@as(usize, 2), family.formats.len);
+        try std.testing.expectEqualStrings("tfq5", family.formats[0]);
+        try std.testing.expectEqualStrings("exl3", family.formats[1]);
+    };
+    try std.testing.expect(found);
+}

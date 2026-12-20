@@ -1,10 +1,11 @@
-//! Inkling 2 Small EXL3 behind the lane engine: exact prompt reuse, multi-stream batching and window rollback.
+//! Inkling 2 Small behind the lane engine: exact prompt reuse, image rows, multi-stream batching and window rollback.
 const std = @import("std");
 const builtin = @import("builtin");
 const mtl = @import("metal");
 const lanes = @import("lanes");
 const st = @import("small_state.zig");
 const fwd = @import("small_forward.zig");
+const img = @import("images.zig");
 const Model = @import("small_model.zig").Model;
 const snapshot = @import("small_snapshot.zig");
 const small_dspark = @import("small_dspark.zig");
@@ -18,7 +19,7 @@ pub const SavedSnap = struct {
     dspark: ?small_dspark_state.Snap = null,
 };
 
-pub const Options = struct { capacity: usize, streams: u32 = 4, budget: u64 };
+pub const Options = struct { capacity: usize, streams: u32 = 4, budget: u64, images: ?img.Encoder = null };
 const shared_widths = [_]usize{ 24, 32 };
 const ring = 4096;
 
@@ -170,6 +171,7 @@ pub const Metal = struct {
             .ptr = self,
             .vtable = &.{
                 .prefill = prefillFn,
+                .prefill_whole_images = true,
                 .prepare_features = prepareFn,
                 .features = featuresFn,
                 .prefill_features = prefillFeaturesFn,
@@ -221,7 +223,7 @@ pub const Metal = struct {
         return @as(u64, @intCast(self.model.weight_plan.n_visits)) * (st.globalSlots(capacity) * st.kv_width * 4 + (9 + self.prompt_rows) * st.conv_row_values * 2) + self.vocab() * 4;
     }
 
-    fn feed(self: *Metal, cache: *st.Cache, ids: []const u32, stream: ?*lanes.Stream) !void {
+    fn feed(self: *Metal, cache: *st.Cache, ids: []const u32, stream: ?*lanes.Stream, pictures: ?*img.Rows) !void {
         const base = cache.len;
         var at: usize = 0;
         while (at < ids.len) {
@@ -239,7 +241,8 @@ pub const Metal = struct {
             const capture = self.prepared and stream != null;
             if (capture) _ = self.nextTapGeneration();
             const taps: ?st.Ref = if (capture) .{ .buf = s.taps.? } else null;
-            try fwd.run(self.model, s, cache, ids[at..end], .{ .taps = taps });
+            const rows_of: []const fwd.ImageRows = if (pictures) |p| p.chunk(base + at, base + end) else &.{};
+            try fwd.run(self.model, s, cache, ids[at..end], .{ .taps = taps, .images = rows_of });
             if (capture) {
                 const rows = end - at;
                 if (self.sink) |k| try k.take(k.ptr, stream.?, .{
@@ -302,7 +305,9 @@ pub const Metal = struct {
         errdefer _ = self.caches.remove(stream);
         stream.cached = 0;
         if (stream.reuse.saved) |saved| try self.restoreOrReset(cache, stream, saved);
-        try self.feed(cache, ids[cache.len..], stream);
+        var pictures = try img.Rows.initHidden(self.gpa, self.options.images, stream, cache.len, st.hidden);
+        defer pictures.deinit();
+        try self.feed(cache, ids[cache.len..], stream, &pictures);
     }
 
     fn restoreSnap(self: *Metal, cache: *st.Cache, stream: *lanes.Stream, snap: *const SavedSnap) !void {
@@ -368,7 +373,7 @@ pub const Metal = struct {
         const ids = try self.gpa.alloc(u32, self.prompt_rows);
         defer self.gpa.free(ids);
         for (ids, 0..) |*t, i| t.* = @intCast((i * 37 + 1) % self.vocab());
-        try self.feed(&cache, ids, null);
+        try self.feed(&cache, ids, null, null);
         const max_w = @min(@min(st.window_rows, self.batch_rows), self.prompt_rows);
         try fwd.run(self.model, &self.scratch, &cache, ids[0..max_w], .{ .all = true });
         for (1..max_w + 1) |rows| {

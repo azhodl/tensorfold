@@ -1,7 +1,8 @@
-//! Non-looped Inkling 2 Small EXL3 forward encoded on Metal for prompt chunks, verify windows and decode.
+//! Non-looped Inkling 2 Small EXL3 and TFQ5 forward encoded on Metal for prompt chunks, verify windows and decode.
 const std = @import("std");
 const mtl = @import("metal");
 const ck = @import("../../../core/checkpoint_metal.zig");
+const tfq5_metal = @import("../../../core/tfq5_metal.zig");
 const exl3_proj = @import("core").exl3_projection;
 const layer_plan = @import("../plan.zig");
 const ap = @import("attention_plan.zig");
@@ -15,11 +16,13 @@ const Model = model_file.Model;
 
 pub const Ref = state.Ref;
 pub const Segment = struct { cache: *state.Cache, rows: usize };
+pub const ImageRows = @import("images.zig").ImageRows;
 pub const Options = struct {
     all: bool = false,
     ids: ?Ref = null,
     flight: ?*mtl.CommandBuffer = null,
     taps: ?state.Ref = null,
+    images: []const ImageRows = &.{},
 };
 
 pub const FinalPlan = struct { work_rows: usize, logits_rows: usize, logits_row: usize, capture_rows: usize };
@@ -200,7 +203,33 @@ fn attendSegments(m: *const Model, e: mtl.ComputeEncoder, s: *state.Scratch, v: 
 }
 
 fn routedExperts(m: *const Model, e: mtl.ComputeEncoder, s: *state.Scratch, layer_idx: usize, rows: usize) !void {
-    const exp = &m.weights.layers[layer_idx].experts;
+    const lw = &m.weights.layers[layer_idx];
+    if (lw.tfq5) |tfq5_layer| {
+        const pipes = if (m.pipes.tfq5) |*p| p else return error.Tfq5NotLoaded;
+        try tfq5_metal.encodeMoe(
+            pipes,
+            e,
+            tfq5_layer,
+            .{ .buf = s.mlp_normed },
+            m.config.text.hidden,
+            .{ .buf = s.route_ids },
+            m.config.text.topk,
+            .{ .buf = s.gu },
+            .{ .buf = s.down },
+            m.config.text.topk,
+            @intCast(rows),
+            m.config.text.topk,
+            .swiglu_softcap,
+            m.config.text.gate_cap,
+            m.config.text.up_cap,
+            false,
+            false,
+            false,
+        );
+        glue.expertCombine(&m.pipes.glue, e, at(s.down, 0), at(s.route_weights, 0), at(s.mlp_out, 0), @intCast(rows), state.hidden);
+        return;
+    }
+    const exp = &lw.experts;
     if (exp.shard_ids.len > 0) e.useResources(exp.shard_ids, mtl.ResourceUsage.read);
     const total_rows = rows * state.experts_per_token;
     const w13 = exl3_proj.Experts{
@@ -275,6 +304,17 @@ fn commitFullHistories(m: *const Model, e: mtl.ComputeEncoder, segments: []const
     };
 }
 
+/// Image rows ride one segment's chunk, fit their buffer, and replace only placeholder tokens.
+fn checkImages(m: *const Model, ids: []const u32, segments: usize, options: Options) !void {
+    if (options.images.len == 0) return;
+    if (segments != 1 or options.ids != null) return error.Inkling2ImageRows;
+    for (options.images) |im| {
+        const end = @as(usize, im.row) + im.rows;
+        if (im.rows == 0 or end > ids.len or im.off + @as(usize, im.rows) * state.hidden * 2 > im.buf.length()) return error.Inkling2ImageRows;
+        for (ids[im.row..end]) |id| if (id != m.config.image_token) return error.Inkling2ImageRows;
+    }
+}
+
 pub fn run(m: *const Model, s: *state.Scratch, cache: *state.Cache, ids: []const u32, options: Options) !void {
     return runShared(m, s, &.{.{ .cache = cache, .rows = ids.len }}, ids, options);
 }
@@ -294,6 +334,7 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
         for (ids) |id| if (id >= m.config.text.vocab) return error.Inkling2Token;
         @memcpy(s.ids.slice(u32, rows), ids);
     }
+    try checkImages(m, ids, segments.len, options);
     var base: usize = 0;
     for (segments, 0..) |seg, si| {
         for (0..seg.rows) |i| {
@@ -309,6 +350,7 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
     const cb = m.queue.commandBuffer();
     const e = cb.compute(.serial);
     small_ops.embedNorm(&m.pipes.small, e, options.ids orelse at(s.ids, 0), r(m.weights.embed), r(m.weights.embed_norm), at(s.p, 0), @intCast(rows));
+    for (options.images) |im| copyBf16(m, e, at(im.buf, im.off), at(s.p, @as(usize, im.row) * state.hidden * 2), @as(usize, im.rows) * state.hidden);
     for (m.weight_plan.visits[0..m.weight_plan.n_visits]) |*v| try visit(m, e, s, v, segments, rows, options.taps);
     widen(m, e, at(s.p, 0), at(s.partial, 0), rows * state.hidden);
     const final = finalPlan(rows, options.all, options.taps != null);

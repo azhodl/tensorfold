@@ -1,14 +1,20 @@
-//! Inkling 2 Small EXL3 on Metal: text-only serving with exact prompt reuse, budgeted stream state and DSpark.
+//! Inkling 2 Small on Metal: TFQ5 and EXL3 serving with optional vision tower, prompt reuse, budgeted stream state and DSpark.
 const std = @import("std");
 const mtl = @import("metal");
 const api = @import("engine_api");
 const lanes = @import("lanes");
 const cache_room = api.cache_room;
 const exl3_pack = @import("../families/inkling2/exl3_pack.zig");
-const Model = @import("../families/inkling2/metal/small_model.zig").Model;
+const small_model = @import("../families/inkling2/metal/small_model.zig");
+const Model = small_model.Model;
 const st = @import("../families/inkling2/metal/small_state.zig");
 const backend = @import("../families/inkling2/metal/small_backend.zig");
 const dspark = @import("../families/inkling2/metal/small_dspark.zig");
+const vision = @import("../families/inkling2/metal/vision.zig");
+
+pub const exl3_vision_refusal = "inkling2 EXL3 pack is text-only; serve without --vision";
+pub const text_only_vision_refusal =
+    "inkling2: --vision requires a checkpoint with vision_config; this text-only checkpoint has no vision tower";
 
 const Host = struct {
     gpa: std.mem.Allocator,
@@ -17,6 +23,8 @@ const Host = struct {
     metal: *backend.Metal,
     drafter: ?*dspark.Drafter = null,
     drafted: ?lanes.drafted.Drafted = null,
+    vision: ?*vision.Tower = null,
+    markers: [1]u32 = undefined,
     warm: mtl.keepalive.Target,
     clock: lanes.backend.WallClock,
     config: lanes.Config = undefined,
@@ -34,14 +42,27 @@ const Host = struct {
         if (h.drafted) |*d| d.deinit();
         if (h.drafter) |d| d.deinit();
         h.metal.deinit();
+        if (h.vision) |v| v.deinit();
         h.model.deinit();
         h.gpa.destroy(h);
+    }
+
+    fn encode(ctx: *anyopaque, image: lanes.stream.Image) !mtl.Buffer {
+        const h: *Host = @ptrCast(@alignCast(ctx));
+        const tower = h.vision orelse return error.InklingVisionDisabled;
+        return tower.encodeInput(image.pixels, image.gh, image.gw);
+    }
+
+    fn prepare(ctx: *anyopaque, a: std.mem.Allocator, bytes: []const u8, cap: u32) !api.PreparedImage {
+        const h: *Host = @ptrCast(@alignCast(ctx));
+        const p = try vision.prepare(h.io, a, bytes, cap);
+        return .{ .pixels = p.pixels, .gh = p.gh, .gw = p.gw, .tokens = p.tokens, .hash = p.hash };
     }
 };
 
 pub fn refusal(o: api.Open) ?[]const u8 {
     if (exl3_pack.refusal(.{
-        .vision = o.vision != null,
+        .vision = false,
         .cfg = o.cfg_enabled or o.cfg_batched,
         .loops = o.loops,
         .precision = if (o.precision) |p| @tagName(p) else null,
@@ -49,8 +70,8 @@ pub fn refusal(o: api.Open) ?[]const u8 {
     if (o.mtp_drafts != null or o.mtp_confidence != null) return "inkling2: use --drafter for the checkpoint's DSpark head; external draft controls remain unsupported";
     if (o.speed_up != null) return "inkling2: this Metal engine serves one Mac; --speed-up is unsupported";
     if (o.learn != null or o.learn_conversations) return "inkling2: learned disk states are not implemented; serve without --learn and --learn-conversations";
-    if (o.record != null) return "inkling2: --record is unsupported for Small EXL3";
-    if (o.glp != null) return "inkling2: --glp steering is unsupported for Small EXL3";
+    if (o.record != null) return "inkling2: --record is unsupported for Small";
+    if (o.glp != null) return "inkling2: --glp steering is unsupported for Small";
     if (o.prompt_cache_gib) |g| if (!std.math.isFinite(g) or g < 0 or g > 1024 * 1024) return "inkling2: --prompt-cache-gib must be a finite, nonnegative budget";
     return null;
 }
@@ -61,7 +82,7 @@ fn drafterDirectory(o: api.Open) ?[]const u8 {
 
 fn contextProblem(window: i64, fits: usize) ?[]const u8 {
     if (window < 1) return "inkling2: --context must be at least one token, and the selected context must fit the Metal state budget";
-    if (window > fits) return "inkling2: --context exceeds the largest window this Mac can afford beside the Small EXL3 checkpoint and DSpark state";
+    if (window > fits) return "inkling2: --context exceeds the largest window this Mac can afford beside the Small checkpoint and DSpark state";
     return null;
 }
 
@@ -74,13 +95,32 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
         problem.* = why;
         return null;
     }
+    if (o.vision != null) {
+        const pack = small_model.detectPack(gpa, io, o.dir) catch null;
+        if (pack) |pk| if (pk != .tfq5) {
+            problem.* = exl3_vision_refusal;
+            return null;
+        };
+    }
     const pool = mtl.objc.Pool.push();
     defer pool.pop();
     const model = Model.load(gpa, io, o.dir) catch |err| {
-        problem.* = try std.fmt.allocPrint(a, "the native Inkling 2 Small EXL3 engine cannot load this checkpoint ({s})", .{@errorName(err)});
+        problem.* = try std.fmt.allocPrint(a, "the native Inkling 2 Small engine cannot load this checkpoint ({s})", .{@errorName(err)});
         return null;
     };
     errdefer model.deinit();
+    if (o.vision != null) {
+        if (!model.isTfq5()) {
+            model.deinit();
+            problem.* = exl3_vision_refusal;
+            return null;
+        }
+        if (!model.config.has_vision) {
+            model.deinit();
+            problem.* = text_only_vision_refusal;
+            return null;
+        }
+    }
     const drafter_dir = drafterDirectory(o);
     const drafter = if (drafter_dir) |dir| dspark.Drafter.init(gpa, io, model.device, model, dir) catch |err| {
         problem.* = try std.fmt.allocPrint(a, "--drafter: Inkling 2 Small DSpark cannot load {s} ({s})", .{ dir, @errorName(err) });
@@ -88,6 +128,15 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
         return null;
     } else null;
     errdefer if (drafter) |d| d.deinit();
+    const tower = if (o.vision) |v| vision.Tower.load(gpa, io, o.dir, model.device, model.queue, &model.config, .{ .max_tokens = v.image_tokens }) catch |err| {
+        problem.* = try std.fmt.allocPrint(a, "Inkling 2 Small cannot load its image tower ({s})", .{@errorName(err)});
+        if (drafter) |d| d.deinit();
+        model.deinit();
+        return null;
+    } else null;
+    errdefer if (tower) |t| t.deinit();
+    const image_rows: u64 = if (o.vision) |v| @as(u64, v.image_tokens) * st.hidden * 2 else 0;
+    const image_bytes: u64 = if (tower) |t| t.bytes() + image_rows else 0;
 
     var ram: u64 = 0;
     if (@import("builtin").os.tag.isDarwin()) {
@@ -95,8 +144,9 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
         if (@import("sys").sysctlByName("hw.memsize", &ram, &len, null, 0) != 0) ram = 0;
     }
     const scratch: u64 = st.scratchBytes(st.batch_rows) + st.scratchBytes(st.prompt_rows);
-    const resident = model.residentBytes() + scratch + if (drafter) |d| d.fixedBytes() + dspark.Drafter.scoreBytes(0) else 0;
+    const resident = model.residentBytes() + scratch + image_bytes + if (drafter) |d| d.fixedBytes() + dspark.Drafter.scoreBytes(0) else 0;
     const budget = cacheBudget(ram, model.device.maxWorkingSet(), @import("sys").getenv("INKLING2_LOAD_LIMIT_GB"), resident) catch {
+        if (tower) |t| t.deinit();
         if (drafter) |d| d.deinit();
         model.deinit();
         problem.* = "INKLING2_LOAD_LIMIT_GB is not a load limit: give a number of GB above 0, or unset it for 75% of RAM";
@@ -109,6 +159,7 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
     const fits = longest(budget, model.config.text.max_context, streams, draft_fixed, draft_token, draft_shared_token);
     const window: i64 = o.context orelse @intCast(fits);
     if (contextProblem(window, fits)) |why| {
+        if (tower) |t| t.deinit();
         if (drafter) |d| d.deinit();
         model.deinit();
         problem.* = why;
@@ -125,9 +176,16 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
     h.io = io;
     h.model = model;
     h.drafter = drafter;
+    h.vision = tower;
+    h.markers = .{model.config.image_token};
     const reserved = if (drafter != null) streams * dspark.Drafter.streamBytes(@intCast(window)) + dspark.Drafter.scoreBytes(@intCast(window)) - dspark.Drafter.scoreBytes(0) else 0;
     if (reserved > budget) return error.DSparkReservationExceeded;
-    h.metal = try backend.Metal.init(gpa, model, .{ .capacity = @intCast(window), .streams = @max(o.lanes, 1), .budget = budget - reserved });
+    h.metal = try backend.Metal.init(gpa, model, .{
+        .capacity = @intCast(window),
+        .streams = @max(o.lanes, 1),
+        .budget = budget - reserved,
+        .images = if (tower != null) .{ .ctx = h, .encode = Host.encode } else null,
+    });
     errdefer h.metal.deinit();
     try h.metal.warm();
     h.drafted = null;
@@ -156,6 +214,16 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
         .logprobs = true,
         .draft_sources = .{ .drafter = if (drafter_dir) |dir| .{ .kind = "DSpark", .name = o.drafter_name orelse dir } else null },
     });
+    if (o.vision) |v| h.host.info_.vision = .{
+        .ctx = h,
+        .prepare = Host.prepare,
+        .image_token = model.config.image_token,
+        .markers = &h.markers,
+        .part_type = "image",
+        .image_tokens = v.image_tokens,
+        .max_images = v.max_images,
+        .explain = vision.problem,
+    };
     h.cache = null;
     h.cache_cap = if (o.prompt_cache_gib) |g| @intFromFloat(g * (1 << 30)) else budget;
     if (h.cache_cap > 0) {
@@ -206,7 +274,7 @@ test "inkling2 small: native admission keeps DSpark opt-in and refuses unsupport
     o.drafts = true;
     o.drafter = null;
     o.vision = .{};
-    try std.testing.expectEqualStrings("inkling2 EXL3 pack is text-only; serve without --vision", refusal(o).?);
+    try std.testing.expect(refusal(o) == null);
     o.vision = null;
     o.cfg_enabled = true;
     try std.testing.expect(refusal(o) != null);
@@ -250,10 +318,16 @@ test "inkling2 small: native admission keeps DSpark opt-in and refuses unsupport
     try std.testing.expect(contextProblem(-1, 10) != null);
     try std.testing.expect(contextProblem(11, 10) != null);
     try std.testing.expect(contextProblem(10, 10) == null);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "checkpoint.json", .data = "{}" });
+    const exl3_dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(exl3_dir);
     var why: []const u8 = "";
+    o.dir = exl3_dir;
     o.vision = .{};
     try std.testing.expect((try open(std.testing.allocator, std.testing.allocator, std.testing.io, o, &why)) == null);
-    try std.testing.expectEqualStrings("inkling2 EXL3 pack is text-only; serve without --vision", why);
+    try std.testing.expectEqualStrings(exl3_vision_refusal, why);
     o.vision = null;
     o.slide = true;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

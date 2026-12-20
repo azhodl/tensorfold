@@ -47,7 +47,7 @@ pub const postConv = forward_attention.postConv;
 pub const convInputsForAttention = forward_attention.convInputsForAttention;
 pub const SegMeta = struct { is_tree: bool = false, max_depth: u32 = 0 };
 /// The BF16 rows [off, off + rows * hidden * 2) of `buf` replace the normed embeddings of chunk rows [row, row + rows).
-pub const ImageRows = struct { row: u32, rows: u32, buf: mtl.Buffer, off: usize = 0 };
+pub const ImageRows = @import("images.zig").ImageRows;
 pub const Options = struct {
     all: bool = false,
     prompt: bool = false,

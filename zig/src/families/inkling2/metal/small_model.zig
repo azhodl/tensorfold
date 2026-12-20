@@ -1,22 +1,28 @@
-//! Inkling 2 Small EXL3 resident text model: dense BF16 tensors, borrowed EXL3 expert descriptors and Metal pipelines.
+//! Inkling 2 Small resident text model: dense BF16 tensors, EXL3 or TFQ5 routed experts, and Metal pipelines.
 const std = @import("std");
 const platform = @import("sys");
 const mtl = @import("metal");
 const sources = @import("kernel_sources");
 const st = @import("core").safetensors;
+const shards = @import("core").checkpoint_host;
 const exl3 = @import("core").exl3_format;
 const exl3_proj = @import("core").exl3_projection;
 const ck = @import("../../../core/checkpoint_metal.zig");
 const mv = @import("../../../core/bf16_matvec.zig");
+const tfq5_metal = @import("../../../core/tfq5_metal.zig");
+const tfq5_store = @import("../../../core/tfq5_metal_store.zig");
 const cfg = @import("../config.zig");
 const exl3_cfg = @import("../exl3_config.zig");
 const exl3_pack = @import("../exl3_pack.zig");
 const layer_plan = @import("../plan.zig");
+const admission = @import("admission.zig");
 const attention = @import("attention.zig");
 const glue = @import("glue.zig");
 const dense_file = @import("dense.zig");
 const small_ops = @import("small_ops.zig");
 const small_state = @import("small_state.zig");
+
+pub const PackKind = enum { exl3_single, exl3_split, tfq5 };
 
 pub const Tensor = ck.Tensor;
 pub const DynamicConv = struct { static_w: Tensor, projection: Tensor };
@@ -54,7 +60,8 @@ pub const LayerWeights = struct {
     mlp_conv: Tensor,
     router_weight: Tensor,
     router_bias: Tensor,
-    experts: ExpertTables,
+    experts: ExpertTables = undefined,
+    tfq5: ?tfq5_metal.MoeLayer = null,
 };
 
 pub const Weights = struct {
@@ -81,6 +88,7 @@ pub const Pipelines = struct {
     glue: glue.Pipelines,
     small: small_ops.Pipelines,
     exl3: exl3_proj.Pipelines,
+    tfq5: ?tfq5_metal.MoePipelines = null,
     dense: [6]mtl.Pipeline,
     matvec_outputs: mv.Count,
     dense_multi: [3]mtl.Pipeline,
@@ -89,6 +97,10 @@ pub const Pipelines = struct {
     runtime: [runtime_names.len]mtl.Pipeline,
 
     pub fn load(gpa: std.mem.Allocator, device: mtl.Device) !Pipelines {
+        return loadWith(gpa, device, false);
+    }
+
+    pub fn loadWith(gpa: std.mem.Allocator, device: mtl.Device, need_tfq5: bool) !Pipelines {
         var p: Pipelines = undefined;
         p.matvec_outputs = try mv.readCount();
         p.attention = try attention.Kernels.init(gpa, device);
@@ -99,6 +111,8 @@ pub const Pipelines = struct {
         errdefer p.small.deinit();
         p.exl3 = try exl3_proj.Pipelines.load(device);
         errdefer p.exl3.deinit();
+        p.tfq5 = if (need_tfq5) try tfq5_metal.MoePipelines.load(device) else null;
+        errdefer if (p.tfq5) |*t5| t5.deinit();
         {
             const lib = try mtl.Library.fromSource(device, sources.spark25_glue, .{
                 .language = mtl.CompileOptions.mlx().language,
@@ -153,6 +167,7 @@ pub const Pipelines = struct {
         p.norm.deinit();
         for (p.dense) |pipe| pipe.deinit();
         for (p.dense_multi) |pipe| pipe.deinit();
+        if (p.tfq5) |*t5| t5.deinit();
         p.exl3.deinit();
         p.small.deinit();
         p.glue.deinit();
@@ -345,6 +360,7 @@ fn loadDenseWeights(gpa: std.mem.Allocator, c: *const ck.Checkpoint, config: *co
         l.router_weight = try get(c, "model.llm.layers.{d}.mlp.gate.weight", .{layer}, .bf16, &.{ config.text.experts, h });
         l.router_bias = try get(c, "model.llm.layers.{d}.mlp.gate.bias", .{layer}, .f32, &.{config.text.experts});
         l.experts = undefined;
+        l.tfq5 = null;
     }
 
     return .{
@@ -372,6 +388,60 @@ fn logWhy(why: *const cfg.Why) void {
     if (!@import("builtin").is_test) std.log.err("inkling2_small: {s}", .{why.text()});
 }
 
+/// Exact non-looped Inkling 2 Small geometry and constants admitted for Metal TFQ5 serving.
+pub fn admitSmallTfq5Config(c: *const cfg.Config, why: *cfg.Why) !void {
+    if (c.quant != .modelopt_nvfp4) {
+        why.set("inkling2 Small TFQ5 requires modelopt NVFP4 base quantization_config", .{});
+        return error.UnsupportedQuant;
+    }
+    const t = c.text;
+    if (t.loop != null) {
+        why.set("inkling2 Small TFQ5 expects a non-looped checkpoint (loop_config must be absent)", .{});
+        return error.NotInkling2Small;
+    }
+    if (t.hidden != exl3_cfg.hidden or t.layers != exl3_cfg.layers or t.vocab != exl3_cfg.vocab or
+        t.unpadded_vocab != exl3_cfg.vocabulary or t.window != exl3_cfg.local_window or
+        t.d_rel != cfg.d_rel or t.rel_extent != exl3_cfg.local_window or
+        (t.log_floor != 8192 and t.log_floor != 128000) or
+        t.block != exl3_cfg.block_size or t.experts != exl3_cfg.experts or t.topk != exl3_cfg.topk or
+        t.expert_inter != exl3_cfg.intermediate or t.max_context != exl3_cfg.maximum_context)
+    {
+        why.set("inkling2 Small TFQ5 geometry mismatch: expected 48 layers, hidden 4608, 384 experts, inter 2304", .{});
+        return error.UnsupportedInkling2Geometry;
+    }
+    for ([_]cfg.Heads{ t.local, t.global }) |h| {
+        if (h.q != 48 or h.kv != 8 or h.dim != cfg.head_dim) {
+            why.set("inkling2 Small TFQ5 expects 48 query heads, 8 KV heads, head_dim 128", .{});
+            return error.UnsupportedInkling2Geometry;
+        }
+    }
+    if (t.eps != 1e-6 or t.log_alpha != 0.1 or t.qk_clip != 22.627416997969522 or
+        t.rel_clip != 8 or t.route_scale != 8 or t.gate_cap != 4 or t.up_cap != 25 or
+        t.logit_cap != 30)
+    {
+        why.set("inkling2 Small TFQ5 constants differ from the published checkpoint", .{});
+        return error.UnsupportedInkling2Constants;
+    }
+}
+
+pub fn detectPack(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !PackKind {
+    const single_manifest = try std.fs.path.join(gpa, &.{ dir, "experts", "checkpoint.json" });
+    defer gpa.free(single_manifest);
+    const split_manifest = try std.fs.path.join(gpa, &.{ dir, "checkpoint.json" });
+    defer gpa.free(split_manifest);
+    const has_single = try fileExists(io, single_manifest);
+    const has_split = try fileExists(io, split_manifest);
+    const has_tfq5_tables = tfq5_store.hasTables(gpa, io, dir);
+    const has_tfq5_l0 = tfq5_store.hasMoeLayer(gpa, io, dir, 0);
+    if (has_single and has_split) return error.AmbiguousLayout;
+    if ((has_single or has_split) and (has_tfq5_tables or has_tfq5_l0)) return error.AmbiguousLayout;
+    if (has_single) return .exl3_single;
+    if (has_split) return .exl3_split;
+    if (has_tfq5_l0 and !has_tfq5_tables) return error.MissingTfq5Tables;
+    if (has_tfq5_tables) return .tfq5;
+    return error.MissingManifest;
+}
+
 pub const Model = struct {
     gpa: std.mem.Allocator,
     device: mtl.Device,
@@ -381,6 +451,9 @@ pub const Model = struct {
     weights: Weights,
     weight_plan: layer_plan.Plan,
     expert_buffers: std.ArrayList(mtl.Buffer) = .empty,
+    tfq5_tables: ?mtl.Buffer = null,
+    tfq5_layers: std.ArrayList(tfq5_store.OwnedMoeLayer) = .empty,
+    tfq5_bytes: u64 = 0,
     pipes: Pipelines,
 
     pub fn load(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !*Model {
@@ -403,6 +476,84 @@ pub const Model = struct {
         return loadExpertShard(gpa, device, path, batch, k_by_expert, w13_out, w2_out);
     }
 
+    pub fn isTfq5(m: *const Model) bool {
+        return m.tfq5_tables != null;
+    }
+
+    fn loadTfq5Into(m: *Model, gpa: std.mem.Allocator, io: std.Io, dir: []const u8, strict_small: bool) !void {
+        const cfg_path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
+        defer gpa.free(cfg_path);
+        const cfg_text = try std.Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(1 << 24));
+        defer gpa.free(cfg_text);
+        var why: cfg.Why = .{};
+        m.config = cfg.parse(gpa, cfg_text, &why) catch |err| {
+            logWhy(&why);
+            return err;
+        };
+        if (strict_small) {
+            admitSmallTfq5Config(&m.config, &why) catch |err| {
+                logWhy(&why);
+                return err;
+            };
+        } else {
+            if (m.config.quant != .modelopt_nvfp4) return error.UnsupportedQuant;
+            if (m.config.text.loop != null) return error.NotInkling2Small;
+            const ct = m.config.text;
+            if (ct.hidden != small_state.hidden or ct.experts < ct.topk or ct.experts > small_state.expert_count or
+                ct.expert_inter != small_state.intermediate or ct.layers == 0 or
+                ct.layers > small_state.layer_slots or ct.local.q != small_state.heads or
+                ct.local.kv != small_state.kv_heads or ct.global.q != small_state.heads or
+                ct.global.kv != small_state.kv_heads) return error.UnsupportedInkling2Geometry;
+        }
+        var precs: [small_state.layer_slots]layer_plan.Precision = @splat(.tfq5);
+        m.weight_plan = try layer_plan.build(&m.config.text, precs[0..m.config.text.layers]);
+
+        for (0..m.config.text.layers) |li| {
+            if (!tfq5_store.hasMoeLayer(gpa, io, dir, li)) return error.MissingTfq5Layer;
+        }
+        const files = try shards.shardFiles(gpa, io, dir);
+        defer shards.freeShardFiles(gpa, files);
+        try admission.admitVisionHeaders(gpa, io, files, &m.config);
+
+        m.device = try mtl.Device.init();
+        errdefer m.device.deinit();
+        m.queue = try m.device.queue();
+        errdefer m.queue.deinit();
+        m.checkpoint = ck.Checkpoint.init(gpa);
+        errdefer m.checkpoint.deinit();
+
+        for (files) |path| {
+            try m.checkpoint.addFileSelected(m.device, path, "", admission.text_prefix);
+        }
+
+        m.weights = try loadDenseWeights(gpa, &m.checkpoint, &m.config, &m.weight_plan);
+        errdefer {
+            gpa.free(m.weights.attn_queries);
+            gpa.free(m.weights.mlp_queries);
+            gpa.free(m.weights.layers);
+        }
+
+        const t5 = try tfq5_store.loadTables(gpa, io, m.device, dir);
+        m.tfq5_tables = t5;
+        m.tfq5_bytes = t5.length();
+        errdefer {
+            for (m.tfq5_layers.items) |*owned| owned.deinit();
+            m.tfq5_layers.deinit(gpa);
+            if (m.tfq5_tables) |tb| tb.deinit();
+        }
+        try m.tfq5_layers.ensureTotalCapacity(gpa, m.config.text.layers);
+        for (0..m.config.text.layers) |li| {
+            const path = tfq5_store.findMoeShard(gpa, io, dir, li) orelse return error.MissingTfq5Layer;
+            defer gpa.free(path);
+            var owned = try tfq5_store.loadMoeLayerRank(gpa, io, m.device, path, t5, m.config.text.experts, m.config.text.hidden, m.config.text.expert_inter, 1, 0);
+            errdefer owned.deinit();
+            m.tfq5_bytes += owned.bytes;
+            m.weights.layers[li].tfq5 = owned.layer;
+            m.tfq5_layers.appendAssumeCapacity(owned);
+        }
+        m.pipes = try Pipelines.loadWith(gpa, m.device, true);
+    }
+
     fn loadDir(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, strict_small: bool) !*Model {
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
@@ -410,16 +561,20 @@ pub const Model = struct {
         errdefer gpa.destroy(m);
         m.gpa = gpa;
         m.expert_buffers = .empty;
+        m.tfq5_tables = null;
+        m.tfq5_layers = .empty;
+        m.tfq5_bytes = 0;
 
+        const pack = try detectPack(gpa, io, dir);
+        if (pack == .tfq5) {
+            try m.loadTfq5Into(gpa, io, dir, strict_small);
+            return m;
+        }
+        const layout: exl3_pack.Layout = if (pack == .exl3_single) .single_dense else .split_dense;
         const single_manifest = try std.fs.path.join(gpa, &.{ dir, "experts", "checkpoint.json" });
         defer gpa.free(single_manifest);
         const split_manifest = try std.fs.path.join(gpa, &.{ dir, "checkpoint.json" });
         defer gpa.free(split_manifest);
-        const has_single = try fileExists(io, single_manifest);
-        const has_split = try fileExists(io, split_manifest);
-        if (has_single and has_split) return error.AmbiguousLayout;
-        if (!has_single and !has_split) return error.MissingManifest;
-        const layout: exl3_pack.Layout = if (has_single) .single_dense else .split_dense;
 
         const cfg_path = if (layout == .single_dense)
             try std.fs.path.join(gpa, &.{ dir, "config.json" })
@@ -562,22 +717,25 @@ pub const Model = struct {
     }
 
     pub fn residentBytes(m: *const Model) u64 {
-        var total: u64 = m.checkpoint.residentBytes();
+        var total: u64 = m.checkpoint.residentBytes() + m.tfq5_bytes;
         for (m.expert_buffers.items) |b| total += b.length();
-        for (m.weights.layers) |lw| {
+        for (m.weights.layers) |lw| if (lw.tfq5 == null) {
             total += lw.experts.w13_descs.length();
             total += lw.experts.w2_descs.length();
-        }
+        };
         return total;
     }
 
     pub fn deinit(m: *Model) void {
         m.pipes.deinit();
-        for (m.weights.layers) |*lw| {
+        for (m.weights.layers) |*lw| if (lw.tfq5 == null) {
             lw.experts.w13_descs.deinit();
             lw.experts.w2_descs.deinit();
             m.gpa.free(lw.experts.shard_ids);
-        }
+        };
+        for (m.tfq5_layers.items) |*owned| owned.deinit();
+        m.tfq5_layers.deinit(m.gpa);
+        if (m.tfq5_tables) |tb| tb.deinit();
         for (m.expert_buffers.items) |b| b.deinit();
         m.expert_buffers.deinit(m.gpa);
         m.gpa.free(m.weights.attn_queries);

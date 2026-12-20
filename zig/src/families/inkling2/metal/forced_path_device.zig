@@ -76,6 +76,9 @@ fn smallModel(gpa: std.mem.Allocator) !*small_model.Model {
     m.checkpoint = ck.Checkpoint.init(gpa);
     errdefer m.checkpoint.deinit();
     m.expert_buffers = .empty;
+    m.tfq5_tables = null;
+    m.tfq5_layers = .empty;
+    m.tfq5_bytes = 0;
     m.config = smallConfig();
     var precs: [6]plan.Precision = @splat(.exl3);
     m.weight_plan = try plan.build(&m.config.text, &precs);
