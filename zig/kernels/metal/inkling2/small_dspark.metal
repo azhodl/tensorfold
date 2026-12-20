@@ -402,3 +402,188 @@ kernel void tf_ink2_small_dspark_base(const device bfloat* unembed [[buffer(0)]]
     if (r0 + rr < a.rows && c0 + cc < a.vocab) small_dspark_store_base(out, uint64_t(r0 + rr) * a.vocab + c0 + cc, sh_c[rr][cc]);
   }
 }
+
+struct SmallDsparkAttentionSplitArgs { uint splits, streams; uint committed[8], ring[8], from[8]; };
+struct SmallDsparkAttentionReduceArgs { uint splits, total_q; };
+
+[[max_total_threads_per_threadgroup(384)]]
+kernel void tf_ink2_small_dspark_attn_split(
+    const device bfloat* q [[buffer(0)]], const device bfloat* block_k [[buffer(1)]], const device bfloat* block_v [[buffer(2)]],
+    device float* part_o [[buffer(3)]], device float2* part_ml [[buffer(4)]],
+    const device bfloat* ck0 [[buffer(5)]], const device bfloat* ck1 [[buffer(6)]],
+    const device bfloat* ck2 [[buffer(7)]], const device bfloat* ck3 [[buffer(8)]], const device bfloat* ck4 [[buffer(9)]],
+    const device bfloat* ck5 [[buffer(10)]], const device bfloat* ck6 [[buffer(11)]], const device bfloat* ck7 [[buffer(12)]],
+    const device bfloat* cv0 [[buffer(13)]], const device bfloat* cv1 [[buffer(14)]], const device bfloat* cv2 [[buffer(15)]],
+    const device bfloat* cv3 [[buffer(16)]], const device bfloat* cv4 [[buffer(17)]], const device bfloat* cv5 [[buffer(18)]],
+    const device bfloat* cv6 [[buffer(19)]], const device bfloat* cv7 [[buffer(20)]], constant SmallDsparkAttentionSplitArgs& a [[buffer(21)]],
+    uint3 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float smem[3456];
+  threadgroup bfloat* sh_q = (threadgroup bfloat*)smem;
+  threadgroup int* sh_key = (threadgroup int*)(smem + 1024);
+  const uint tid = sg * 32u + lane, kv = tg.x / a.splits, sp = tg.x % a.splits, s = tg.y, qb = tg.z, kw = sg;
+  const uint committed = a.committed[s], ring = a.ring[s], first_key = a.from[s];
+  const uint retained = committed - first_key, count = retained + 8u;
+  const uint tiles_total = (count + 383u) / 384u;
+  const uint tiles_per = (tiles_total + a.splits - 1u) / a.splits;
+  const uint base_lo = min(sp * tiles_per * 384u, count);
+  const uint base_hi = min((sp + 1u) * tiles_per * 384u, count);
+  const device bfloat* context_k = s == 0u ? ck0 : s == 1u ? ck1 : s == 2u ? ck2 : s == 3u ? ck3 : s == 4u ? ck4 : s == 5u ? ck5 : s == 6u ? ck6 : ck7;
+  const device bfloat* context_v = s == 0u ? cv0 : s == 1u ? cv1 : s == 2u ? cv2 : s == 3u ? cv3 : s == 4u ? cv4 : s == 5u ? cv5 : s == 6u ? cv6 : cv7;
+  for (uint i = tid; i < 512u; i += 384u) {
+    const uint qi_loc = i / 32u, d4 = (i % 32u) * 4u, qi = qb * 16u + qi_loc, row = qi / 6u, qh = kv * 6u + (qi % 6u);
+    *(threadgroup bfloat4*)(sh_q + qi_loc * 128u + d4) = *(const device bfloat4*)(q + uint64_t((s * 8u + row) * 48u + qh) * 128u + d4);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const short2 home = tfps::frag_home(ushort(lane));
+  tfps::frag<bfloat> fq[8];
+  TF_UNROLL for (short t = 0; t < 8; t++) tfps::frag_get_tg(fq[t], sh_q, 128, 0, 16 * t, home);
+  tfps::frag<float> acc[4][2];
+  TF_UNROLL for (short c = 0; c < 4; c++) { acc[c][0] = tfps::frag<float>(0); acc[c][1] = tfps::frag<float>(0); }
+  float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
+  const device bfloat *bk = block_k + uint64_t(s) * 8192u + kv * 128u, *bv = block_v + uint64_t(s) * 8192u + kv * 128u;
+  const device bfloat *ck = context_k + kv * 128u, *cv = context_v + kv * 128u;
+  for (uint base = base_lo; base < base_hi; base += 384u) {
+    {
+      const uint j = base + tid;
+      sh_key[tid] = j < base_hi ? (j < retained ? int((first_key + j) % ring) : -2 - int(j - retained)) : -1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (base + kw * 32u < base_hi) {
+      tfps::frag<float> lo_s = tfps::frag<float>(0), hi_s = tfps::frag<float>(0);
+      TF_UNROLL for (short t = 0; t < 8; t++) {
+        tfps::frag<bfloat> b0, b1;
+#ifndef TF_SIMD_FRAGS
+        const device bfloat* kr[4];
+        TF_UNROLL for (short i = 0; i < 4; i++) {
+          const int kp = sh_key[kw * 32u + 8 * i + home.y];
+          kr[i] = (kp >= 0 ? ck + uint64_t(kp) * 1024u : (kp <= -2 ? bk + uint64_t(-2 - kp) * 1024u : bk)) + home.x;
+        }
+        b0 = tfps::frag<bfloat>(*(const device bfloat4*)(kr[0] + 16 * t), *(const device bfloat4*)(kr[1] + 16 * t));
+        b1 = tfps::frag<bfloat>(*(const device bfloat4*)(kr[2] + 16 * t), *(const device bfloat4*)(kr[3] + 16 * t));
+#else
+        TF_UNROLL for (short e = 0; e < 8; e++) {
+          const int kp0 = sh_key[kw * 32u + tfps::t_key(e, home)], kp1 = sh_key[kw * 32u + 16 + tfps::t_key(e, home)];
+          const int dd = 16 * t + tfps::t_dim(e, home);
+          b0[e] = kp0 >= 0 ? ck[uint64_t(kp0) * 1024u + dd] : (kp0 <= -2 ? bk[uint64_t(-2 - kp0) * 1024u + dd] : bfloat(0));
+          b1[e] = kp1 >= 0 ? ck[uint64_t(kp1) * 1024u + dd] : (kp1 <= -2 ? bk[uint64_t(-2 - kp1) * 1024u + dd] : bfloat(0));
+        }
+#endif
+        tfps::mma_16x32<false, true>(lo_s, hi_s, fq[t], b0, b1);
+      }
+      float sc[16], factor[2], bsum[2] = {0.0f, 0.0f};
+      bool vmask[16];
+      TF_UNROLL for (short i = 0; i < 16; i++) {
+        const float v = (i < 8 ? lo_s[i] : hi_s[i & 7]) * SDSP_SCALE;
+        const int kp = sh_key[kw * 32u + (i < 8 ? 0 : 16) + tfps::p_col(i & 7, home)];
+        vmask[i] = kp != -1; sc[i] = vmask[i] ? v : -INFINITY;
+      }
+      TF_UNROLL for (short h = 0; h < 2; h++) {
+        float bm = -INFINITY;
+        TF_UNROLL for (short i = 0; i < 4; i++) {
+          if (vmask[4 * h + i]) bm = sdsp_nan_max(bm, sc[4 * h + i]);
+          if (vmask[8 + 4 * h + i]) bm = sdsp_nan_max(bm, sc[8 + 4 * h + i]);
+        }
+        const float om = m[h], nm = sdsp_nan_max(om, sdsp_row_max(bm));
+        factor[h] = isnan(nm) ? NAN : (om == -INFINITY ? 0.0f : (nm == om ? 1.0f : precise::exp(om - nm)));
+        m[h] = nm;
+      }
+      tfps::frag<bfloat> p1[2], p2[2], p3[2];
+      TF_UNROLL for (short i = 0; i < 16; i++) {
+        const short e = i & 7, h = e >> 2, kb = i < 8 ? 0 : 1;
+        const float pr = vmask[i] ? precise::exp(sc[i] - m[h]) : 0.0f;
+        bsum[h] += pr;
+        const bfloat x = bfloat(pr); const float r1 = pr - float(x); const bfloat y = bfloat(r1);
+        p1[kb][e] = x; p2[kb][e] = y; p3[kb][e] = bfloat(r1 - float(y));
+      }
+      TF_UNROLL for (short h = 0; h < 2; h++) l[h] = l[h] * factor[h] + sdsp_row_sum(bsum[h]);
+      TF_UNROLL for (short c = 0; c < 4; c++) TF_UNROLL for (short e = 0; e < 8; e++) { acc[c][0][e] *= factor[e >> 2]; acc[c][1][e] *= factor[e >> 2]; }
+      TF_UNROLL for (short kb = 0; kb < 2; kb++) {
+#ifndef TF_SIMD_FRAGS
+        const int kpa = sh_key[kw * 32u + 16 * kb + home.y], kpb = sh_key[kw * 32u + 16 * kb + home.y + 8];
+        const device bfloat* va = (kpa >= 0 ? cv + uint64_t(kpa) * 1024u : (kpa <= -2 ? bv + uint64_t(-2 - kpa) * 1024u : bv)) + home.x;
+        const device bfloat* vb = (kpb >= 0 ? cv + uint64_t(kpb) * 1024u : (kpb <= -2 ? bv + uint64_t(-2 - kpb) * 1024u : bv)) + home.x;
+#endif
+        TF_UNROLL for (short c = 0; c < 4; c++) {
+          tfps::frag<bfloat> v0, v1;
+#ifndef TF_SIMD_FRAGS
+          v0 = tfps::frag<bfloat>(*(const device bfloat4*)(va + 32 * c), *(const device bfloat4*)(vb + 32 * c));
+          v1 = tfps::frag<bfloat>(*(const device bfloat4*)(va + 32 * c + 16), *(const device bfloat4*)(vb + 32 * c + 16));
+#else
+          TF_UNROLL for (short e = 0; e < 8; e++) {
+            const int kp = sh_key[kw * 32u + 16 * kb + tfps::p_row(e, home)], dd = 32 * c + tfps::p_col(e, home);
+            v0[e] = kp >= 0 ? cv[uint64_t(kp) * 1024u + dd] : (kp <= -2 ? bv[uint64_t(-2 - kp) * 1024u + dd] : bfloat(0));
+            v1[e] = kp >= 0 ? cv[uint64_t(kp) * 1024u + dd + 16] : (kp <= -2 ? bv[uint64_t(-2 - kp) * 1024u + dd + 16] : bfloat(0));
+          }
+#endif
+          tfps::mma_16x32<false, false>(acc[c][0], acc[c][1], p1[kb], v0, v1);
+          tfps::mma_16x32<false, false>(acc[c][0], acc[c][1], p2[kb], v0, v1);
+          tfps::mma_16x32<false, false>(acc[c][0], acc[c][1], p3[kb], v0, v1);
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  threadgroup float *sh_m = smem, *sh_l = smem + 192, *sh_part = smem + 384;
+  TF_UNROLL for (short h = 0; h < 2; h++) {
+    const uint qr_loc = uint(home.y) + uint(h) * 8u;
+    if (home.x == 0) { sh_m[kw * 16u + qr_loc] = m[h]; sh_l[kw * 16u + qr_loc] = l[h]; }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float w_kw[2] = {0.0f, 0.0f};
+  TF_UNROLL for (short h = 0; h < 2; h++) {
+    const uint qr_loc = uint(home.y) + uint(h) * 8u;
+    float gm = -INFINITY; for (uint k = 0; k < 12u; k++) gm = sdsp_nan_max(gm, sh_m[k * 16u + qr_loc]);
+    if (isnan(gm)) { w_kw[h] = kw == 0u ? NAN : 0.0f; } else {
+      w_kw[h] = (gm != -INFINITY && l[h] > 0.0f) ? precise::exp(m[h] - gm) : 0.0f;
+    }
+  }
+  if (tid < 16u) {
+    const uint qr_loc = tid, qr = qb * 16u + qr_loc, row = qr / 6u, qh = kv * 6u + (qr % 6u);
+    const uint64_t flat_q = uint64_t(s * 8u + row) * 48u + qh;
+    float gm = -INFINITY; for (uint k = 0; k < 12u; k++) gm = sdsp_nan_max(gm, sh_m[k * 16u + qr_loc]);
+    float gl = 0.0f;
+    if (isnan(gm)) gl = NAN;
+    else if (gm != -INFINITY) {
+      for (uint k = 0; k < 12u; k++) if (sh_l[k * 16u + qr_loc] > 0.0f) gl += sh_l[k * 16u + qr_loc] * precise::exp(sh_m[k * 16u + qr_loc] - gm);
+    }
+    part_ml[flat_q * a.splits + sp] = float2(gm, gl);
+  }
+  TF_UNROLL for (short c = 0; c < 4; c++) TF_UNROLL for (short j = 0; j < 2; j++) {
+    TF_UNROLL for (short e = 0; e < 8; e++) {
+      const uint qr_loc = uint(home.y) + uint(e >> 2) * 8u;
+      sh_part[(kw * 16u + qr_loc) * 16u + uint(home.x + TF_COL(e))] = isnan(w_kw[e >> 2]) ? NAN : acc[c][j][e] * w_kw[e >> 2];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 256u) {
+      const uint qr_loc = tid / 16u, d_in = tid % 16u, qr = qb * 16u + qr_loc;
+      const uint row = qr / 6u, qh = kv * 6u + (qr % 6u), dd = 32u * uint(c) + 16u * uint(j) + d_in;
+      const uint64_t flat_q = uint64_t(s * 8u + row) * 48u + qh;
+      float tot = 0.0f; for (uint k = 0; k < 12u; k++) tot += sh_part[(k * 16u + qr_loc) * 16u + d_in];
+      part_o[(flat_q * a.splits + sp) * 128u + dd] = tot;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void tf_ink2_small_dspark_attn_reduce(
+    const device float* part_o [[buffer(0)]], const device float2* part_ml [[buffer(1)]],
+    device bfloat* out [[buffer(2)]], constant SmallDsparkAttentionReduceArgs& a [[buffer(3)]],
+    uint flat_q [[threadgroup_position_in_grid]], uint dd [[thread_index_in_threadgroup]]) {
+  if (flat_q >= a.total_q) return;
+  float gm = -INFINITY;
+  for (uint sp = 0; sp < a.splits; ++sp) gm = sdsp_nan_max(gm, part_ml[uint64_t(flat_q) * a.splits + sp].x);
+  if (isnan(gm)) { out[uint64_t(flat_q) * 128u + dd] = bfloat(NAN); return; }
+  float gl = 0.0f, num = 0.0f;
+  if (gm != -INFINITY) {
+    for (uint sp = 0; sp < a.splits; ++sp) {
+      const float2 ml = part_ml[uint64_t(flat_q) * a.splits + sp];
+      if (ml.y > 0.0f) {
+        const float w = precise::exp(ml.x - gm);
+        gl += ml.y * w;
+        num += part_o[(uint64_t(flat_q) * a.splits + sp) * 128u + dd] * w;
+      }
+    }
+  }
+  out[uint64_t(flat_q) * 128u + dd] = bfloat(gl > 0.0f ? num / gl : 0.0f);
+}

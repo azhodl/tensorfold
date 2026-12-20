@@ -1,8 +1,131 @@
 // TensorFold TFQ5 (1.5..5.0 bpw Gaussian Trellis) fused Metal MoE kernels with per-projection mixed rates.
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+#ifdef TF_ENABLE_NAX
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#endif
 using namespace metal;
 
 #define TF5_UNROLL _Pragma("clang loop unroll(full)")
+
+namespace tfq5_nax {
+template <typename T> using frag = vec<T, 8>;
+#ifdef TF_ENABLE_NAX
+inline short2 frag_home(ushort l) {
+  return short2(short((l & 8) + ((l & 1) << 2)), short(((l & 16) >> 2) | ((l >> 1) & 3)));
+}
+template <typename T, typename P>
+inline void frag_get(thread frag<T>& f, P p, int ld, int r, int c, short2 home) {
+  const P q = p + (r + home.y) * ld + (c + home.x);
+  TF5_UNROLL for (short e = 0; e < 8; ++e) f[e] = T(q[(e >> 2) * 8 * ld + (e & 3)]);
+}
+template <typename T, typename P>
+inline void frag_get_t(thread frag<T>& f, P p, int ld, int r, int c, short2 home) {
+  frag_get(f, p, ld, r, c, home);
+}
+template <typename O, typename P>
+inline void frag_put_tg(thread const frag<float>& f, P p, int ld, int r, int c, short2 home) {
+  P q = p + (r + home.y) * ld + (c + home.x);
+  TF5_UNROLL for (short e = 0; e < 8; ++e) q[(e >> 2) * 8 * ld + (e & 3)] = O(f[e]);
+}
+template <typename C, typename A, typename B>
+inline void mma_16x32_nt(thread frag<C>& lo, thread frag<C>& hi, thread const frag<A>& a,
+                         thread const frag<B>& b0, thread const frag<B>& b1) {
+  using namespace mpp::tensor_ops;
+  constexpr auto shape = matmul2d_descriptor(16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<shape, execution_simdgroup> op;
+  auto left = op.template get_left_input_cooperative_tensor<A, B, C>();
+  auto right = op.template get_right_input_cooperative_tensor<A, B, C>();
+  auto acc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>,
+                                                            metal::remove_addrspace_t<decltype(right)>, C>();
+  TF5_UNROLL for (short e = 0; e < 8; ++e) {
+    left[e] = a[e];
+    right[e] = b0[e];
+    right[8 + e] = b1[e];
+    acc[e] = lo[e];
+    acc[8 + e] = hi[e];
+  }
+  op.run(left, right, acc);
+  TF5_UNROLL for (short e = 0; e < 8; ++e) {
+    lo[e] = acc[e];
+    hi[e] = acc[8 + e];
+  }
+}
+#else
+#define TF5_COL(e) (((e) & 1) + 8 * (((e) >> 1) & 1))
+inline short2 frag_home(ushort l) {
+  return short2(short(((l & 8) >> 1) | ((l & 1) << 1)), short(((l & 16) >> 2) | ((l >> 1) & 3)));
+}
+template <typename T, typename P>
+inline void frag_get(thread frag<T>& f, P p, int ld, int r, int c, short2 home) {
+  const P q = p + (r + home.y) * ld + (c + home.x);
+  TF5_UNROLL for (short e = 0; e < 8; ++e) f[e] = T(q[(e >> 2) * 8 * ld + TF5_COL(e)]);
+}
+template <typename T, typename P>
+inline void frag_get_t(thread frag<T>& f, P p, int ld, int r, int c, short2 home) {
+  TF5_UNROLL for (short e = 0; e < 8; ++e) {
+    f[e] = T(p[(r + home.x + TF5_COL(e)) * ld + c + home.y + (e >> 2) * 8]);
+  }
+}
+template <typename O, typename P>
+inline void frag_put_tg(thread const frag<float>& f, P p, int ld, int r, int c, short2 home) {
+  P q = p + (r + home.y) * ld + (c + home.x);
+  TF5_UNROLL for (short e = 0; e < 8; ++e) q[(e >> 2) * 8 * ld + TF5_COL(e)] = O(f[e]);
+}
+template <typename C, typename A, typename B>
+inline void mma_16x32_nt(thread frag<C>& lo, thread frag<C>& hi, thread const frag<A>& a,
+                         thread const frag<B>& b0, thread const frag<B>& b1) {
+  simdgroup_matrix<A, 8, 8> a00, a01, a10, a11;
+  simdgroup_matrix<B, 8, 8> b00, b01, b10, b11, c00, c01, c10, c11;
+  simdgroup_matrix<C, 8, 8> d00, d01, d10, d11, e00, e01, e10, e11;
+  a00.thread_elements()[0] = a[0]; a00.thread_elements()[1] = a[1];
+  a01.thread_elements()[0] = a[2]; a01.thread_elements()[1] = a[3];
+  a10.thread_elements()[0] = a[4]; a10.thread_elements()[1] = a[5];
+  a11.thread_elements()[0] = a[6]; a11.thread_elements()[1] = a[7];
+  b00.thread_elements()[0] = b0[0]; b00.thread_elements()[1] = b0[1];
+  b01.thread_elements()[0] = b0[2]; b01.thread_elements()[1] = b0[3];
+  b10.thread_elements()[0] = b0[4]; b10.thread_elements()[1] = b0[5];
+  b11.thread_elements()[0] = b0[6]; b11.thread_elements()[1] = b0[7];
+  c00.thread_elements()[0] = b1[0]; c00.thread_elements()[1] = b1[1];
+  c01.thread_elements()[0] = b1[2]; c01.thread_elements()[1] = b1[3];
+  c10.thread_elements()[0] = b1[4]; c10.thread_elements()[1] = b1[5];
+  c11.thread_elements()[0] = b1[6]; c11.thread_elements()[1] = b1[7];
+  d00.thread_elements()[0] = lo[0]; d00.thread_elements()[1] = lo[1];
+  d01.thread_elements()[0] = lo[2]; d01.thread_elements()[1] = lo[3];
+  d10.thread_elements()[0] = lo[4]; d10.thread_elements()[1] = lo[5];
+  d11.thread_elements()[0] = lo[6]; d11.thread_elements()[1] = lo[7];
+  e00.thread_elements()[0] = hi[0]; e00.thread_elements()[1] = hi[1];
+  e01.thread_elements()[0] = hi[2]; e01.thread_elements()[1] = hi[3];
+  e10.thread_elements()[0] = hi[4]; e10.thread_elements()[1] = hi[5];
+  e11.thread_elements()[0] = hi[6]; e11.thread_elements()[1] = hi[7];
+  simdgroup_multiply_accumulate(d00, a00, b00, d00);
+  simdgroup_multiply_accumulate(d01, a00, b01, d01);
+  simdgroup_multiply_accumulate(d10, a10, b00, d10);
+  simdgroup_multiply_accumulate(d11, a10, b01, d11);
+  simdgroup_multiply_accumulate(e00, a00, c00, e00);
+  simdgroup_multiply_accumulate(e01, a00, c01, e01);
+  simdgroup_multiply_accumulate(e10, a10, c00, e10);
+  simdgroup_multiply_accumulate(e11, a10, c01, e11);
+  simdgroup_multiply_accumulate(d00, a01, b10, d00);
+  simdgroup_multiply_accumulate(d01, a01, b11, d01);
+  simdgroup_multiply_accumulate(d10, a11, b10, d10);
+  simdgroup_multiply_accumulate(d11, a11, b11, d11);
+  simdgroup_multiply_accumulate(e00, a01, c10, e00);
+  simdgroup_multiply_accumulate(e01, a01, c11, e01);
+  simdgroup_multiply_accumulate(e10, a11, c10, e10);
+  simdgroup_multiply_accumulate(e11, a11, c11, e11);
+  lo[0] = d00.thread_elements()[0]; lo[1] = d00.thread_elements()[1];
+  lo[2] = d01.thread_elements()[0]; lo[3] = d01.thread_elements()[1];
+  lo[4] = d10.thread_elements()[0]; lo[5] = d10.thread_elements()[1];
+  lo[6] = d11.thread_elements()[0]; lo[7] = d11.thread_elements()[1];
+  hi[0] = e00.thread_elements()[0]; hi[1] = e00.thread_elements()[1];
+  hi[2] = e01.thread_elements()[0]; hi[3] = e01.thread_elements()[1];
+  hi[4] = e10.thread_elements()[0]; hi[5] = e10.thread_elements()[1];
+  hi[6] = e11.thread_elements()[0]; hi[7] = e11.thread_elements()[1];
+}
+#undef TF5_COL
+#endif
+} // namespace tfq5_nax
 
 struct TfTfq5ExpertMeta {
   ulong gate_word_off, up_word_off, down_word_off;
@@ -693,16 +816,76 @@ inline void tfq5f_nb_unrolled(
   }
 }
 
+template <uint RATE_X2, uint NB_DIRECT>
+inline void tfq5f_nb_direct(
+    const device uint* row_w, const device half* row_sc, uint nbc,
+    const device float4* x_rot, uint proj_stride_bc, const threadgroup uint* s_slot, uint nb,
+    const threadgroup half* s_lut, uint sg, uint lane,
+    thread float* out_lo, thread float* out_hi) {
+  constexpr uint tw = 4u * RATE_X2, bw = 64u * tw;
+  const uint t = lane & 3u;
+  const device float4* xp[NB_DIRECT];
+  float acc_lo[NB_DIRECT], acc_hi[NB_DIRECT];
+  TF5_UNROLL
+  for (uint r = 0u; r < NB_DIRECT; ++r) {
+    xp[r] = (r < nb) ? (x_rot + ulong(s_slot[r]) * proj_stride_bc) : nullptr;
+    acc_lo[r] = 0.0f;
+    acc_hi[r] = 0.0f;
+  }
+  for (uint bc = 0u; bc < nbc; ++bc) {
+    const device uint* blk_w = row_w + ulong(bc) * bw;
+    const float fsc = float(row_sc[bc]);
+    float blo[NB_DIRECT], bhi[NB_DIRECT];
+    TF5_UNROLL
+    for (uint r = 0u; r < NB_DIRECT; ++r) {
+      blo[r] = 0.0f;
+      bhi[r] = 0.0f;
+    }
+    uint3 next_w = tfq5f_load_words<RATE_X2>(blk_w + sg * tw, lane);
+    for (uint tc8 = 0u; tc8 < 8u; ++tc8) {
+      const uint3 cur_w = next_w;
+      if (tc8 < 7u) next_w = tfq5f_load_words<RATE_X2>(blk_w + (8u * (tc8 + 1u) + sg) * tw, lane);
+      half w[8];
+      tfq5f_unpack_lut<RATE_X2>(cur_w, lane, s_lut, w);
+      const float w0 = float(w[0]), w1 = float(w[1]), w2 = float(w[2]), w3 = float(w[3]);
+      const float w4 = float(w[4]), w5 = float(w[5]), w6 = float(w[6]), w7 = float(w[7]);
+      const uint x_off = bc * 32u + tc8 * 4u + t;
+      TF5_UNROLL
+      for (uint r = 0u; r < NB_DIRECT; ++r) {
+        const float4 xv = (xp[r] != nullptr) ? xp[r][x_off] : float4(0.0f);
+        blo[r] = fma(w3, xv.w, fma(w2, xv.z, fma(w1, xv.y, fma(w0, xv.x, blo[r]))));
+        bhi[r] = fma(w7, xv.w, fma(w6, xv.z, fma(w5, xv.y, fma(w4, xv.x, bhi[r]))));
+      }
+    }
+    TF5_UNROLL
+    for (uint r = 0u; r < NB_DIRECT; ++r) {
+      acc_lo[r] = fma(blo[r], fsc, acc_lo[r]);
+      acc_hi[r] = fma(bhi[r], fsc, acc_hi[r]);
+    }
+  }
+  TF5_UNROLL
+  for (uint r = 0u; r < NB_DIRECT; ++r) {
+    acc_lo[r] += simd_shuffle_xor(acc_lo[r], ushort(1));
+    acc_lo[r] += simd_shuffle_xor(acc_lo[r], ushort(2));
+    acc_hi[r] += simd_shuffle_xor(acc_hi[r], ushort(1));
+    acc_hi[r] += simd_shuffle_xor(acc_hi[r], ushort(2));
+    out_lo[r] = acc_lo[r];
+    out_hi[r] = acc_hi[r];
+  }
+}
+
 template <uint RATE_X2>
 inline void tfq5f_nb8_adapt(
     const device uint* row_w, const device half* row_sc, uint nbc,
     const device float4* x_rot, uint proj_stride_bc, const threadgroup uint* s_slot, uint nb,
     const threadgroup half* s_lut, threadgroup float4* s_x, uint sg, uint lane,
     thread float (&out_lo)[8], thread float (&out_hi)[8]) {
-  if (nb <= 2u) {
-    tfq5f_nb_unrolled<RATE_X2, 2>(row_w, row_sc, nbc, x_rot, proj_stride_bc, s_slot, nb, s_lut, s_x, sg, lane, out_lo, out_hi);
+  if (nb == 1u) {
+    tfq5f_nb_direct<RATE_X2, 1>(row_w, row_sc, nbc, x_rot, proj_stride_bc, s_slot, nb, s_lut, sg, lane, out_lo, out_hi);
+  } else if (nb == 2u) {
+    tfq5f_nb_direct<RATE_X2, 2>(row_w, row_sc, nbc, x_rot, proj_stride_bc, s_slot, nb, s_lut, sg, lane, out_lo, out_hi);
   } else if (nb <= 4u) {
-    tfq5f_nb_unrolled<RATE_X2, 4>(row_w, row_sc, nbc, x_rot, proj_stride_bc, s_slot, nb, s_lut, s_x, sg, lane, out_lo, out_hi);
+    tfq5f_nb_direct<RATE_X2, 4>(row_w, row_sc, nbc, x_rot, proj_stride_bc, s_slot, nb, s_lut, sg, lane, out_lo, out_hi);
   } else {
     tfq5f_nb_unrolled<RATE_X2, 8>(row_w, row_sc, nbc, x_rot, proj_stride_bc, s_slot, nb, s_lut, s_x, sg, lane, out_lo, out_hi);
   }
@@ -982,5 +1165,264 @@ kernel void tf_tfq5_moe_down_nb16(
     const uint col = br * 128u + lane * 4u;
     vy = tfq5m_mul_su(vy, su_sv, em.down_sv_off, col, (em.flags & 32u) != 0u);
     tfq5m_store4(ey, ulong(s_out_idx[r]) * p.dims + col, vy, (p.flags >> 1) & 1u);
+  }
+}
+
+struct Tfq5Mma32Smem {
+  half s_lut[2048];
+#ifndef TF_ENABLE_NAX
+  half sw[128][20];
+#endif
+  union {
+    half x[32][128];
+    float out[16][128];
+  } u;
+};
+
+template <uint RATE_X2>
+inline void tfq5f_mma32_run(
+    const device uint* row_w, const device half* row_sc, uint nbc,
+    const device float4* x_rot, uint proj_stride_bc, const device uint* members_grp, uint nb,
+    threadgroup Tfq5Mma32Smem& sm, uint sg, uint lane,
+    thread tfq5_nax::frag<float>& acc_lo, thread tfq5_nax::frag<float>& acc_hi) {
+  constexpr uint tw = 4u * RATE_X2, bw = 256u * RATE_X2;
+  const uint m_sg = sg >> 2, r_sg = sg & 3u;
+  const bool m_active = (m_sg * 16u) < nb;
+  const short2 home = tfq5_nax::frag_home(ushort(lane));
+  acc_lo = tfq5_nax::frag<float>(0.0f);
+  acc_hi = tfq5_nax::frag<float>(0.0f);
+
+#ifdef TF_ENABLE_NAX
+  const uint perm_lane = (uint(home.y) << 2) | (uint(home.x) >> 2);
+  const uint sub0 = 2u * r_sg, sub1 = sub0 + 1u;
+  const uint x_row0 = m_sg * 16u + uint(home.y);
+  const uint x_col_home = uint(home.x);
+
+  for (uint bc = 0u; bc < nbc; ++bc) {
+    for (uint r = sg; r < 32u; r += 8u) {
+      const uint sl = (r < nb) ? members_grp[r] : 0u;
+      const float4 xv = (r < nb) ? x_rot[ulong(sl) * proj_stride_bc + bc * 32u + lane] : float4(0.0f);
+      *reinterpret_cast<threadgroup half4*>(&sm.u.x[r][lane * 4u]) = half4(xv);
+    }
+    const device uint* blk_w = row_w + ulong(bc) * bw;
+    const float fsc = float(row_sc[bc]);
+    uint3 nw0 = m_active ? tfq5f_load_words<RATE_X2>(blk_w + sub0 * tw, perm_lane) : uint3(0u);
+    uint3 nw1 = m_active ? tfq5f_load_words<RATE_X2>(blk_w + sub1 * tw, perm_lane) : uint3(0u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (m_active) {
+      tfq5_nax::frag<float> blk_lo = tfq5_nax::frag<float>(0.0f);
+      tfq5_nax::frag<float> blk_hi = tfq5_nax::frag<float>(0.0f);
+      TF5_UNROLL
+      for (uint tc8 = 0u; tc8 < 8u; ++tc8) {
+        const uint3 cw0 = nw0, cw1 = nw1;
+        if (tc8 < 7u) {
+          const uint next_off = 8u * (tc8 + 1u);
+          nw0 = tfq5f_load_words<RATE_X2>(blk_w + (next_off + sub0) * tw, perm_lane);
+          nw1 = tfq5f_load_words<RATE_X2>(blk_w + (next_off + sub1) * tw, perm_lane);
+        }
+        half w0[8], w1[8];
+        tfq5f_unpack_lut<RATE_X2>(cw0, perm_lane, sm.s_lut, w0);
+        tfq5f_unpack_lut<RATE_X2>(cw1, perm_lane, sm.s_lut, w1);
+        const tfq5_nax::frag<half> b0(w0[0], w0[1], w0[2], w0[3], w0[4], w0[5], w0[6], w0[7]);
+        const tfq5_nax::frag<half> b1(w1[0], w1[1], w1[2], w1[3], w1[4], w1[5], w1[6], w1[7]);
+        const threadgroup half* xp = &sm.u.x[x_row0][tc8 * 16u + x_col_home];
+        const tfq5_nax::frag<half> a_frag(*(const threadgroup half4*)xp, *(const threadgroup half4*)(xp + 8u * 128u));
+        tfq5_nax::mma_16x32_nt(blk_lo, blk_hi, a_frag, b0, b1);
+      }
+      TF5_UNROLL
+      for (short e = 0; e < 8; ++e) {
+        acc_lo[e] = fma(blk_lo[e], fsc, acc_lo[e]);
+        acc_hi[e] = fma(blk_hi[e], fsc, acc_hi[e]);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+#else
+  const uint g = lane >> 2, t = lane & 3u;
+  for (uint bc = 0u; bc < nbc; ++bc) {
+    for (uint r = sg; r < 32u; r += 8u) {
+      const uint sl = (r < nb) ? members_grp[r] : 0u;
+      const float4 xv = (r < nb) ? x_rot[ulong(sl) * proj_stride_bc + bc * 32u + lane] : float4(0.0f);
+      *reinterpret_cast<threadgroup half4*>(&sm.u.x[r][lane * 4u]) = half4(xv);
+    }
+    const device uint* blk_w = row_w + ulong(bc) * bw;
+    const float fsc = float(row_sc[bc]);
+    tfq5_nax::frag<float> blk_lo = tfq5_nax::frag<float>(0.0f);
+    tfq5_nax::frag<float> blk_hi = tfq5_nax::frag<float>(0.0f);
+    for (uint tc8 = 0u; tc8 < 8u; ++tc8) {
+      const uint3 cw = tfq5f_load_words<RATE_X2>(blk_w + (8u * tc8 + sg) * tw, lane);
+      half w[8];
+      tfq5f_unpack_lut<RATE_X2>(cw, lane, sm.s_lut, w);
+      *reinterpret_cast<threadgroup half4*>(&sm.sw[sg * 16u + g][t * 4u]) = half4(w[0], w[1], w[2], w[3]);
+      *reinterpret_cast<threadgroup half4*>(&sm.sw[sg * 16u + g + 8u][t * 4u]) = half4(w[4], w[5], w[6], w[7]);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (m_active) {
+        tfq5_nax::frag<half> b0, b1, a_frag;
+        tfq5_nax::frag_get_t(b0, &sm.sw[0][0], 20, int(r_sg * 32u), 0, home);
+        tfq5_nax::frag_get_t(b1, &sm.sw[0][0], 20, int(r_sg * 32u + 16u), 0, home);
+        tfq5_nax::frag_get(a_frag, &sm.u.x[0][0], 128, int(m_sg * 16u), int(tc8 * 16u), home);
+        tfq5_nax::mma_16x32_nt(blk_lo, blk_hi, a_frag, b0, b1);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (m_active) {
+      TF5_UNROLL
+      for (short e = 0; e < 8; ++e) {
+        acc_lo[e] = fma(blk_lo[e], fsc, acc_lo[e]);
+        acc_hi[e] = fma(blk_hi[e], fsc, acc_hi[e]);
+      }
+    }
+  }
+#endif
+}
+
+// Metal 4 NAX (12.00 KiB 2-TG/core direct-register FP16->FP32) / simdgroup_matrix NB<=32 gate/up projection.
+[[max_total_threads_per_threadgroup(256)]]
+kernel void tf_tfq5_moe_gu_mma32(
+    const device uint* words [[buffer(0)]], const device half* scales [[buffer(1)]],
+    const device TfTfq5ExpertMeta* metas [[buffer(2)]], const device half* lut_f16 [[buffer(3)]],
+    const device float4* x_rot [[buffer(4)]], const device TfTfq5GroupItem* items [[buffer(5)]],
+    const device uint* members [[buffer(6)]], const device uint* ind_args [[buffer(7)]],
+    device float* sums [[buffer(8)]], constant TfTfq5MoeParams& p [[buffer(9)]],
+    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
+  const uint it = tg.y;
+  if (it >= ind_args[6]) return;
+  const TfTfq5GroupItem item = items[it];
+  if (item.eid < 0 || item.nb == 0u) return;
+
+  threadgroup Tfq5Mma32Smem sm;
+  reinterpret_cast<threadgroup uint4*>(sm.s_lut)[tid] = reinterpret_cast<const device uint4*>(lut_f16)[tid];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint br = tg.x >> 1, up = tg.x & 1u;
+  const TfTfq5ExpertMeta em = metas[item.eid];
+  const uint nbc = p.dims >> 7, rate = up ? em.up_rate_x2 : em.gate_rate_x2;
+  const device uint* row_w = words + (up ? em.up_word_off : em.gate_word_off) + ulong(br) * nbc * (256ul * rate);
+  const device half* row_sc = scales + (up ? em.up_sc_off : em.gate_sc_off) + ulong(br) * nbc;
+  const device float4* x_rot_proj = x_rot + ulong(up) * nbc * 32ul;
+  const uint proj_stride_bc = 2u * nbc * 32u;
+  const device uint* members_grp = members + item.first;
+
+  tfq5_nax::frag<float> acc_lo, acc_hi;
+  switch (rate) {
+    case 3u:  tfq5f_mma32_run<3>(row_w, row_sc, nbc, x_rot_proj, proj_stride_bc, members_grp, item.nb, sm, sg, lane, acc_lo, acc_hi); break;
+    case 4u:  tfq5f_mma32_run<4>(row_w, row_sc, nbc, x_rot_proj, proj_stride_bc, members_grp, item.nb, sm, sg, lane, acc_lo, acc_hi); break;
+    case 5u:  tfq5f_mma32_run<5>(row_w, row_sc, nbc, x_rot_proj, proj_stride_bc, members_grp, item.nb, sm, sg, lane, acc_lo, acc_hi); break;
+    case 6u:  tfq5f_mma32_run<6>(row_w, row_sc, nbc, x_rot_proj, proj_stride_bc, members_grp, item.nb, sm, sg, lane, acc_lo, acc_hi); break;
+    case 7u:  tfq5f_mma32_run<7>(row_w, row_sc, nbc, x_rot_proj, proj_stride_bc, members_grp, item.nb, sm, sg, lane, acc_lo, acc_hi); break;
+    case 8u:  tfq5f_mma32_run<8>(row_w, row_sc, nbc, x_rot_proj, proj_stride_bc, members_grp, item.nb, sm, sg, lane, acc_lo, acc_hi); break;
+    case 9u:  tfq5f_mma32_run<9>(row_w, row_sc, nbc, x_rot_proj, proj_stride_bc, members_grp, item.nb, sm, sg, lane, acc_lo, acc_hi); break;
+    case 10u: tfq5f_mma32_run<10>(row_w, row_sc, nbc, x_rot_proj, proj_stride_bc, members_grp, item.nb, sm, sg, lane, acc_lo, acc_hi); break;
+    default:  acc_lo = tfq5_nax::frag<float>(0.0f); acc_hi = tfq5_nax::frag<float>(0.0f); break;
+  }
+
+  const uint m_sg = sg >> 2, r_sg = sg & 3u;
+  const short2 home = tfq5_nax::frag_home(ushort(lane));
+  const uint c = lane * 4u;
+  if (m_sg == 0u) {
+    tfq5_nax::frag_put_tg<float>(acc_lo, &sm.u.out[0][0], 128, 0, int(r_sg * 32u), home);
+    tfq5_nax::frag_put_tg<float>(acc_hi, &sm.u.out[0][0], 128, 0, int(r_sg * 32u + 16u), home);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint n0 = min(item.nb, 16u);
+  for (uint r = sg; r < n0; r += 8u) {
+    const uint sl = members_grp[r];
+    *reinterpret_cast<device float4*>(sums + (ulong(sl) * 2ul + up) * p.inter + br * 128u + c) =
+        *reinterpret_cast<const threadgroup float4*>(&sm.u.out[r][c]);
+  }
+  if (item.nb > 16u) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (m_sg == 1u) {
+      tfq5_nax::frag_put_tg<float>(acc_lo, &sm.u.out[0][0], 128, 0, int(r_sg * 32u), home);
+      tfq5_nax::frag_put_tg<float>(acc_hi, &sm.u.out[0][0], 128, 0, int(r_sg * 32u + 16u), home);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint r = 16u + sg; r < item.nb; r += 8u) {
+      const uint sl = members_grp[r];
+      *reinterpret_cast<device float4*>(sums + (ulong(sl) * 2ul + up) * p.inter + br * 128u + c) =
+          *reinterpret_cast<const threadgroup float4*>(&sm.u.out[r - 16u][c]);
+    }
+  }
+}
+
+// Metal 4 NAX (12.00 KiB 2-TG/core direct-register FP16->FP32) / simdgroup_matrix NB<=32 down projection + inv-FWHT-128 + sv.
+[[max_total_threads_per_threadgroup(256)]]
+kernel void tf_tfq5_moe_down_mma32(
+    const device uint* words [[buffer(0)]], const device half* scales [[buffer(1)]],
+    const device half* su_sv [[buffer(2)]], const device TfTfq5ExpertMeta* metas [[buffer(3)]],
+    const device half* lut_f16 [[buffer(4)]], const device float4* act_rot [[buffer(5)]],
+    const device TfTfq5GroupItem* items [[buffer(6)]], const device uint* members [[buffer(7)]],
+    const device uint* ind_args [[buffer(8)]], device uchar* ey [[buffer(9)]],
+    constant TfTfq5MoeParams& p [[buffer(10)]],
+    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
+  const uint it = tg.y;
+  if (it >= ind_args[6]) return;
+  const TfTfq5GroupItem item = items[it];
+  if (item.eid < 0 || item.nb == 0u) return;
+
+  threadgroup Tfq5Mma32Smem sm;
+  reinterpret_cast<threadgroup uint4*>(sm.s_lut)[tid] = reinterpret_cast<const device uint4*>(lut_f16)[tid];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint br = tg.x;
+  const TfTfq5ExpertMeta em = metas[item.eid];
+  const uint nbc = p.inter >> 7, rate = em.down_rate_x2;
+  const device uint* row_w = words + em.down_word_off + ulong(br) * nbc * (256ul * rate);
+  const device half* row_sc = scales + em.down_sc_off + ulong(br) * nbc;
+  const uint proj_stride_bc = nbc * 32u;
+  const device uint* members_grp = members + item.first;
+
+  tfq5_nax::frag<float> acc_lo, acc_hi;
+  switch (rate) {
+    case 3u:  tfq5f_mma32_run<3>(row_w, row_sc, nbc, act_rot, proj_stride_bc, members_grp, item.nb, sm, sg, lane, acc_lo, acc_hi); break;
+    case 4u:  tfq5f_mma32_run<4>(row_w, row_sc, nbc, act_rot, proj_stride_bc, members_grp, item.nb, sm, sg, lane, acc_lo, acc_hi); break;
+    case 5u:  tfq5f_mma32_run<5>(row_w, row_sc, nbc, act_rot, proj_stride_bc, members_grp, item.nb, sm, sg, lane, acc_lo, acc_hi); break;
+    case 6u:  tfq5f_mma32_run<6>(row_w, row_sc, nbc, act_rot, proj_stride_bc, members_grp, item.nb, sm, sg, lane, acc_lo, acc_hi); break;
+    case 7u:  tfq5f_mma32_run<7>(row_w, row_sc, nbc, act_rot, proj_stride_bc, members_grp, item.nb, sm, sg, lane, acc_lo, acc_hi); break;
+    case 8u:  tfq5f_mma32_run<8>(row_w, row_sc, nbc, act_rot, proj_stride_bc, members_grp, item.nb, sm, sg, lane, acc_lo, acc_hi); break;
+    case 9u:  tfq5f_mma32_run<9>(row_w, row_sc, nbc, act_rot, proj_stride_bc, members_grp, item.nb, sm, sg, lane, acc_lo, acc_hi); break;
+    case 10u: tfq5f_mma32_run<10>(row_w, row_sc, nbc, act_rot, proj_stride_bc, members_grp, item.nb, sm, sg, lane, acc_lo, acc_hi); break;
+    default:  acc_lo = tfq5_nax::frag<float>(0.0f); acc_hi = tfq5_nax::frag<float>(0.0f); break;
+  }
+
+  const uint m_sg = sg >> 2, r_sg = sg & 3u;
+  const short2 home = tfq5_nax::frag_home(ushort(lane));
+  const uint col = br * 128u + lane * 4u;
+  const bool has_sv = (em.flags & 32u) != 0u;
+  const uint out_f32 = (p.flags >> 1) & 1u;
+  if (m_sg == 0u) {
+    tfq5_nax::frag_put_tg<float>(acc_lo, &sm.u.out[0][0], 128, 0, int(r_sg * 32u), home);
+    tfq5_nax::frag_put_tg<float>(acc_hi, &sm.u.out[0][0], 128, 0, int(r_sg * 32u + 16u), home);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint n0 = min(item.nb, 16u);
+  for (uint r = sg; r < n0; r += 8u) {
+    const uint sf = members_grp[r];
+    const uint row = sf / p.top_k, s = sf - row * p.top_k;
+    const uint out_idx = row * p.out_slot_stride + s;
+    float4 vy = *reinterpret_cast<const threadgroup float4*>(&sm.u.out[r][lane * 4u]);
+    tfq5m_fwht128_simd4(vy, lane);
+    vy = tfq5m_mul_su(vy, su_sv, em.down_sv_off, col, has_sv);
+    tfq5m_store4(ey, ulong(out_idx) * p.dims + col, vy, out_f32);
+  }
+  if (item.nb > 16u) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (m_sg == 1u) {
+      tfq5_nax::frag_put_tg<float>(acc_lo, &sm.u.out[0][0], 128, 0, int(r_sg * 32u), home);
+      tfq5_nax::frag_put_tg<float>(acc_hi, &sm.u.out[0][0], 128, 0, int(r_sg * 32u + 16u), home);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint r = 16u + sg; r < item.nb; r += 8u) {
+      const uint sf = members_grp[r];
+      const uint row = sf / p.top_k, s = sf - row * p.top_k;
+      const uint out_idx = row * p.out_slot_stride + s;
+      float4 vy = *reinterpret_cast<const threadgroup float4*>(&sm.u.out[r - 16u][lane * 4u]);
+      tfq5m_fwht128_simd4(vy, lane);
+      vy = tfq5m_mul_su(vy, su_sv, em.down_sv_off, col, has_sv);
+      tfq5m_store4(ey, ulong(out_idx) * p.dims + col, vy, out_f32);
+    }
   }
 }

@@ -188,10 +188,11 @@ pub const Drafter = struct {
     fn factsFn(ptr: *anyopaque) dr.Facts {
         const d = cast(ptr);
         return .{
+            .fixed_block = true,
             .depth = 7,
             .step_ms = d.step_ms,
             .prior = &draft_prior,
-            .plain_guard = false,
+            .plain_guard = true,
             .batched = true,
             .chances = true,
             .copy_first = true,
@@ -280,8 +281,8 @@ pub const Drafter = struct {
             const c = at(d.scratch.fused, i * total_rows * state.hidden * 2);
             const ck_ref = at(d.scratch.ck, i * total_rows * state.kv * 2);
             const cv_ref = at(d.scratch.cv, i * total_rows * state.kv * 2);
-            fwd.dense(d.target, e, layer.k_ctx, c, ck_ref, total_rows);
-            fwd.dense(d.target, e, layer.v_ctx, c, cv_ref, total_rows);
+            fwd.project(d.target, e, layer.k_ctx, c, ck_ref, total_rows);
+            fwd.project(d.target, e, layer.v_ctx, c, cv_ref, total_rows);
         }
         e.barrier();
         for (batch) |b| for (d.weights.weights.layers, 0..) |layer, i| {
@@ -378,17 +379,21 @@ pub const Drafter = struct {
                 ctx_v[si] = at(lane.v[li], 0);
                 ring[si] = @intCast(lane.rings[li]);
             }
-            fwd.dense(d.target, e, layer.q, at(s.x, 0), at(s.q_raw, 0), rows);
-            fwd.dense(d.target, e, layer.k, at(s.x, 0), at(s.k_raw, 0), rows);
-            fwd.dense(d.target, e, layer.v, at(s.x, 0), at(s.v_raw, 0), rows);
+            fwd.project(d.target, e, layer.q, at(s.x, 0), at(s.q_raw, 0), rows);
+            fwd.project(d.target, e, layer.k, at(s.x, 0), at(s.k_raw, 0), rows);
+            fwd.project(d.target, e, layer.v, at(s.x, 0), at(s.v_raw, 0), rows);
             k.blockQkv(&d.pipelines, e, at(s.q_raw, 0), at(s.k_raw, 0), at(s.v_raw, 0), r(layer.q_norm), r(layer.k_norm), at(s.q, 0), at(s.kb, 0), at(s.vb, 0), anchors);
-            k.attend(&d.pipelines, e, at(s.q, 0), at(s.kb, 0), at(s.vb, 0), at(s.attn, 0), ctx_k[0..n], ctx_v[0..n], committed[0..n], ring[0..n], from[0..n], li != state.global_layer);
-            fwd.dense(d.target, e, layer.o, at(s.attn, 0), at(s.y, 0), rows);
+            if (li == state.global_layer) {
+                k.attendGlobal(&d.pipelines, e, at(s.q, 0), at(s.kb, 0), at(s.vb, 0), at(s.attn_part_o, 0), at(s.attn_part_ml, 0), at(s.attn, 0), ctx_k[0..n], ctx_v[0..n], committed[0..n], ring[0..n], from[0..n]);
+            } else {
+                k.attend(&d.pipelines, e, at(s.q, 0), at(s.kb, 0), at(s.vb, 0), at(s.attn, 0), ctx_k[0..n], ctx_v[0..n], committed[0..n], ring[0..n], from[0..n], true);
+            }
+            fwd.project(d.target, e, layer.o, at(s.attn, 0), at(s.y, 0), rows);
             k.residualNorm(&d.pipelines, e, at(s.y, 0), at(s.resid, 0), r(layer.post_norm), at(s.next_resid, 0), at(s.x, 0), @intCast(rows), false);
-            fwd.dense(d.target, e, layer.gate, at(s.x, 0), at(s.gate, 0), rows);
-            fwd.dense(d.target, e, layer.up, at(s.x, 0), at(s.up, 0), rows);
+            fwd.project(d.target, e, layer.gate, at(s.x, 0), at(s.gate, 0), rows);
+            fwd.project(d.target, e, layer.up, at(s.x, 0), at(s.up, 0), rows);
             k.swiglu(&d.pipelines, e, at(s.gate, 0), at(s.up, 0), at(s.act, 0), @intCast(rows * state.intermediate));
-            fwd.dense(d.target, e, layer.down, at(s.act, 0), at(s.y, 0), rows);
+            fwd.project(d.target, e, layer.down, at(s.act, 0), at(s.y, 0), rows);
             const next_norm = if (li + 1 < d.weights.weights.layers.len) d.weights.weights.layers[li + 1].input_norm else d.weights.weights.norm;
             k.residualNorm(&d.pipelines, e, at(s.y, 0), at(s.next_resid, 0), r(next_norm), at(s.resid, 0), at(s.x, 0), @intCast(rows), false);
         }

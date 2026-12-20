@@ -80,6 +80,8 @@ pub const Pipelines = struct {
     swiglu: mtl.Pipeline,
     recurrent: mtl.Pipeline,
     logits: mtl.Pipeline,
+    attn_split: mtl.Pipeline,
+    attn_reduce: mtl.Pipeline,
 
     pub fn load(device: mtl.Device) !Pipelines {
         return loadSource(device, sources.inkling2_small_dspark);
@@ -112,6 +114,15 @@ pub const Pipelines = struct {
         };
         inline for (shared_specs) |spec| {
             @field(out, spec[0]) = try mtl.Pipeline.init(device, shared_lib, spec[1], false);
+            loaded += 1;
+            if (@field(out, spec[0]).maxThreads() < spec[2]) return error.DsparkThreads;
+        }
+        const split_specs = .{
+            .{ "attn_split", "tf_ink2_small_dspark_attn_split", @as(u32, 384) },
+            .{ "attn_reduce", "tf_ink2_small_dspark_attn_reduce", @as(u32, 128) },
+        };
+        inline for (split_specs) |spec| {
+            @field(out, spec[0]) = try mtl.Pipeline.init(device, lib, spec[1], false);
             loaded += 1;
             if (@field(out, spec[0]).maxThreads() < spec[2]) return error.DsparkThreads;
         }
@@ -186,6 +197,55 @@ pub fn attend(p: *const Pipelines, e: mtl.ComputeEncoder, q: Ref, block_k: Ref, 
     }
     e.setValue(args, 20);
     e.dispatchGroups(mtl.Size.of(kv_heads, n, 3), mtl.Size.of(384, 1, 1));
+}
+
+pub const AttentionSplitArgs = extern struct {
+    splits: u32,
+    streams: u32,
+    committed: [8]u32,
+    ring: [8]u32,
+    from: [8]u32,
+};
+
+pub const AttentionReduceArgs = extern struct {
+    splits: u32,
+    total_q: u32,
+};
+
+pub fn attendGlobal(p: *const Pipelines, e: mtl.ComputeEncoder, q: Ref, block_k: Ref, block_v: Ref, part_o: Ref, part_ml: Ref, out: Ref, ctx_k: []const Ref, ctx_v: []const Ref, committed: []const u32, ring_capacity: []const u32, from: []const u32) void {
+    const n = ctx_k.len;
+    std.debug.assert(n > 0 and n <= 8 and ctx_v.len == n and committed.len == n and ring_capacity.len == n and from.len == n);
+    var max_count: u32 = 8;
+    for (0..n) |i| {
+        std.debug.assert(ring_capacity[i] > 0 and from[i] <= committed[i]);
+        max_count = @max(max_count, committed[i] - from[i] + 8);
+    }
+    if (max_count <= 1536) {
+        return attend(p, e, q, block_k, block_v, out, ctx_k, ctx_v, committed, ring_capacity, from, false);
+    }
+    const splits: u32 = @min(@as(u32, 16), (max_count + 383) / 384);
+    e.setPipeline(p.attn_split);
+    bind(e, &.{ q, block_k, block_v, part_o, part_ml });
+    for (0..8) |i| {
+        const idx = if (i < n) i else 0;
+        e.setBuffer(ctx_k[idx].buf, ctx_k[idx].off, 5 + i);
+        e.setBuffer(ctx_v[idx].buf, ctx_v[idx].off, 13 + i);
+    }
+    var args: AttentionSplitArgs = .{ .splits = splits, .streams = @intCast(n), .committed = @splat(0), .ring = @splat(1), .from = @splat(0) };
+    for (0..n) |i| {
+        args.committed[i] = committed[i];
+        args.ring[i] = ring_capacity[i];
+        args.from[i] = from[i];
+    }
+    e.setValue(args, 21);
+    e.dispatchGroups(mtl.Size.of(kv_heads * splits, n, 3), mtl.Size.of(384, 1, 1));
+    e.barrier();
+
+    const total_q: u32 = @intCast(n * block_rows * q_heads);
+    e.setPipeline(p.attn_reduce);
+    bind(e, &.{ part_o, part_ml, out });
+    e.setValue(AttentionReduceArgs{ .splits = splits, .total_q = total_q }, 3);
+    groups(e, total_q, 128);
 }
 
 pub fn residualNorm(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, residual: Ref, weight: Ref, new_residual: Ref, normalized: Ref, rows: u32, init: bool) void {

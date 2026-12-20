@@ -225,6 +225,13 @@ pub fn attendDepth(k: *const Kernels, e: anytype, request: depth.Request, r: pla
     return true;
 }
 
+pub fn attendDepthMultiRow(k: *const Kernels, e: anytype, r: planning.Rows, l: planning.Layer, stride: u32, capacity_stride: u32, meta: RowMeta, q: Ref, kv: Cache, rel: Ref, proj: Ref, part_o: Ref, part_ml: Ref, sink: Ref, gate: Ref, out: Ref) bool {
+    const launch = depth.selectMultiRow(r, l, stride, capacity_stride) orelse return false;
+    explain.reportDepth(launch);
+    encodeDepth(k, e, r, l, launch, meta, q, kv, rel, proj, part_o, part_ml, sink, gate, out);
+    return true;
+}
+
 pub fn attendCached(k: *const Kernels, e: anytype, r: planning.Rows, l: planning.Layer, stride: u32, slots: usize, meta: RowMeta, q: Ref, kv: Cache, rel: Ref, proj: Ref, part_o: Ref, part_ml: Ref, sink: Ref, gate: Ref, out: Ref, tab: Ref) !void {
     const launch = try planning.attend(r, l, stride, slots);
     if (launch.path != .decode and launch.path != .decode_gqa) return error.Inkling2RelBiasPath;

@@ -53,6 +53,25 @@ pub fn select(r: p.Rows, l: p.Layer, original_stride: u32, capacity_stride: u32)
     return geometry(r.last_pos, original_stride, capacity_stride);
 }
 
+/// Multi-row / 6:1 GQA global depth split matching `tf_ink2_attn_prompt` bit-for-bit across 1,024-key raw sub-chunks.
+pub fn selectMultiRow(r: p.Rows, l: p.Layer, original_stride: u32, capacity_stride: u32) ?Plan {
+    if (r.rows == 0 or r.streams != 1 or r.kv_heads != 8 or (r.heads != 24 and r.heads != 48)) return null;
+    if (l.window != 0 or !l.tau or l.ring == 0 or l.chunk != p.global_chunk) return null;
+    if (r.last_pos < min_context - 1 or r.last_pos >= max_context) return null;
+    const cap = @min(capacity_stride, max_stride);
+    const needed = r.last_pos / p.global_chunk + 1;
+    if (original_stride != needed or original_stride > cap / per_chunk) return null;
+    const blocks = (r.rows * (r.heads / r.kv_heads) + p.prompt_pairs - 1) / p.prompt_pairs;
+    return .{
+        .live_keys = r.last_pos + 1,
+        .raw_stride = original_stride * per_chunk,
+        .active_subs = r.last_pos / raw_chunk + 1,
+        .original_chunks = original_stride,
+        .raw_grid = .{ blocks, r.kv_heads, r.last_pos / raw_chunk + 1 },
+        .fold_grid = .{ r.rows * r.heads, 1, 1 },
+    };
+}
+
 test {
     _ = @import("decode_depth_test.zig");
 }

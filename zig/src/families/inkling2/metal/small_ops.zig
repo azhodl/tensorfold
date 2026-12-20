@@ -25,13 +25,20 @@ pub const Pipelines = struct {
     route_scores_r32: mtl.Pipeline,
     route_select: mtl.Pipeline,
     conv_dynamic_coalesced: mtl.Pipeline,
+    dense_nax: mtl.Pipeline,
 
     pub fn load(device: mtl.Device) !Pipelines {
         return loadSource(device, sources.small_ops);
     }
 
     pub fn loadSource(device: mtl.Device, text: []const u8) !Pipelines {
-        const lib = try mtl.Library.fromSource(device, text, mtl.CompileOptions.mlx());
+        const prefix = "#define TF_ENABLE_NAX 1\n";
+        const owned = if (device.tensorUnits())
+            try std.mem.concat(std.heap.page_allocator, u8, &.{ prefix, text })
+        else
+            null;
+        defer if (owned) |buf| std.heap.page_allocator.free(buf);
+        const lib = try mtl.Library.fromSource(device, owned orelse text, mtl.CompileOptions.mlx());
         defer lib.deinit();
         const kinds = std.enums.values(plan.Kind);
         const extra_names = [_][:0]const u8{
@@ -46,8 +53,9 @@ pub const Pipelines = struct {
             "tf_ink2_small_route_scores_r32",
             "tf_ink2_small_route_select",
             "tf_ink2_small_conv_dynamic_coalesced",
+            "tf_ink2_small_dense_nax",
         };
-        const extra_threads = [_]u32{ 32, 128, 256, 256, 256, 32, 128, 256, 256, 256, 256 };
+        const extra_threads = [_]u32{ 32, 128, 256, 256, 256, 32, 128, 256, 256, 256, 256, 256 };
         var pipes: [kinds.len + extra_names.len]mtl.Pipeline = undefined;
         var made: usize = 0;
         errdefer for (pipes[0..made]) |pipe| pipe.deinit();
@@ -81,6 +89,7 @@ pub const Pipelines = struct {
             .route_scores_r32 = pipes[15],
             .route_select = pipes[16],
             .conv_dynamic_coalesced = pipes[17],
+            .dense_nax = pipes[18],
         };
     }
 
@@ -207,4 +216,15 @@ pub fn logitsCoalesced(p: *const Pipelines, e: mtl.ComputeEncoder, h: Ref, unemb
     inline for (.{ h, unembed, out }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
     e.setValue(LogitArgs{ .rows = rows, .vocab = vocab }, 3);
     e.dispatchGroups(mtl.Size.of((vocab + 31) / 32, (rows + spec.tile_r - 1) / spec.tile_r, 1), mtl.Size.of(spec.threads, 1, 1));
+}
+
+const DenseTiledArgs = extern struct { rows: u32, n: u32, k: u32, ldy: u32 };
+pub fn denseNax(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w: Ref, out: Ref, rows: u32, n: u32, k: u32) void {
+    std.debug.assert(rows > 0 and n > 0 and n % 8 == 0 and k > 0 and k % 256 == 0);
+    e.setPipeline(p.dense_nax);
+    e.setBuffer(x.buf, x.off, 0);
+    e.setBuffer(w.buf, w.off, 1);
+    e.setValue(DenseTiledArgs{ .rows = rows, .n = n, .k = k, .ldy = n }, 2);
+    e.setBuffer(out.buf, out.off, 3);
+    e.dispatchGroups(mtl.Size.of((rows + 63) / 64, (n + 63) / 64, 1), mtl.Size.of(256, 1, 1));
 }

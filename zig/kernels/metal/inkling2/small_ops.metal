@@ -1,5 +1,9 @@
 #include <metal_stdlib>
 #pragma METAL fp contract(off)
+#include <metal_simdgroup_matrix>
+#ifdef TF_ENABLE_NAX
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#endif
 using namespace metal;
 
 // Inkling 2 Small (H=4608, E=384, 8 blocks/taps) Metal glue and runtime ops; FP32 serial reductions.
@@ -596,5 +600,199 @@ kernel void tf_ink2_small_conv_dynamic_coalesced(
       }
       out[size_t(r) * a.channels + c] = bfloat(precise::divide(sum, 3.0f));
     }
+  }
+}
+
+struct InkSmallDenseTiledArgs {
+  uint rows, n, k, ldy;
+};
+
+#define INK2S_UNROLL _Pragma("clang loop unroll(full)")
+
+namespace ink2s_nax {
+template <typename T> using frag = vec<T, 8>;
+#ifdef TF_ENABLE_NAX
+inline short2 frag_home(ushort l) {
+  return short2(short((l & 8) + ((l & 1) << 2)), short(((l & 16) >> 2) | ((l >> 1) & 3)));
+}
+template <typename T, typename P>
+inline void frag_get(thread frag<T>& f, P p, int ld, int r, int c, short2 home) {
+  const P q = p + (r + home.y) * ld + (c + home.x);
+  INK2S_UNROLL for (short e = 0; e < 8; ++e) f[e] = T(q[(e >> 2) * 8 * ld + (e & 3)]);
+}
+template <typename T, typename P>
+inline void frag_get_t(thread frag<T>& f, P p, int ld, int r, int c, short2 home) {
+  frag_get(f, p, ld, r, c, home);
+}
+template <typename O>
+inline void frag_put_in(thread const frag<float>& f, device O* p, uint ld, uint r, uint c, short2 home, uint nr, uint nc) {
+  INK2S_UNROLL for (short e = 0; e < 8; ++e) {
+    const uint rr = r + uint(home.y) + uint((e >> 2) * 8);
+    const uint cc = c + uint(home.x) + uint(e & 3);
+    if (rr < nr && cc < nc) p[ulong(rr) * ulong(ld) + ulong(cc)] = O(f[e]);
+  }
+}
+template <typename C, typename A, typename B>
+inline void mma_16x32_nt(thread frag<C>& lo, thread frag<C>& hi, thread const frag<A>& a,
+                         thread const frag<B>& b0, thread const frag<B>& b1) {
+  using namespace mpp::tensor_ops;
+  constexpr auto shape = matmul2d_descriptor(16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<shape, execution_simdgroup> op;
+  auto left = op.template get_left_input_cooperative_tensor<A, B, C>();
+  auto right = op.template get_right_input_cooperative_tensor<A, B, C>();
+  auto acc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>,
+                                                            metal::remove_addrspace_t<decltype(right)>, C>();
+  INK2S_UNROLL for (short e = 0; e < 8; ++e) {
+    left[e] = a[e];
+    right[e] = b0[e];
+    right[8 + e] = b1[e];
+    acc[e] = lo[e];
+    acc[8 + e] = hi[e];
+  }
+  op.run(left, right, acc);
+  INK2S_UNROLL for (short e = 0; e < 8; ++e) {
+    lo[e] = acc[e];
+    hi[e] = acc[8 + e];
+  }
+}
+#else
+#define INK2S_COL(e) (((e) & 1) + 8 * (((e) >> 1) & 1))
+inline short2 frag_home(ushort l) {
+  return short2(short(((l & 8) >> 1) | ((l & 1) << 1)), short(((l & 16) >> 2) | ((l >> 1) & 3)));
+}
+template <typename T, typename P>
+inline void frag_get(thread frag<T>& f, P p, int ld, int r, int c, short2 home) {
+  const P q = p + (r + home.y) * ld + (c + home.x);
+  INK2S_UNROLL for (short e = 0; e < 8; ++e) f[e] = T(q[(e >> 2) * 8 * ld + INK2S_COL(e)]);
+}
+template <typename T, typename P>
+inline void frag_get_t(thread frag<T>& f, P p, int ld, int r, int c, short2 home) {
+  INK2S_UNROLL for (short e = 0; e < 8; ++e) {
+    f[e] = T(p[(r + home.x + INK2S_COL(e)) * ld + c + home.y + (e >> 2) * 8]);
+  }
+}
+template <typename O>
+inline void frag_put_in(thread const frag<float>& f, device O* p, uint ld, uint r, uint c, short2 home, uint nr, uint nc) {
+  INK2S_UNROLL for (short e = 0; e < 8; ++e) {
+    const uint rr = r + uint(home.y) + uint((e >> 2) * 8);
+    const uint cc = c + uint(home.x) + uint(INK2S_COL(e));
+    if (rr < nr && cc < nc) p[ulong(rr) * ulong(ld) + ulong(cc)] = O(f[e]);
+  }
+}
+template <typename C, typename A, typename B>
+inline void mma_16x32_nt(thread frag<C>& lo, thread frag<C>& hi, thread const frag<A>& a,
+                         thread const frag<B>& b0, thread const frag<B>& b1) {
+  simdgroup_matrix<A, 8, 8> a00, a01, a10, a11;
+  simdgroup_matrix<B, 8, 8> b00, b01, b10, b11, c00, c01, c10, c11;
+  simdgroup_matrix<C, 8, 8> d00, d01, d10, d11, e00, e01, e10, e11;
+  a00.thread_elements()[0] = a[0]; a00.thread_elements()[1] = a[1];
+  a01.thread_elements()[0] = a[2]; a01.thread_elements()[1] = a[3];
+  a10.thread_elements()[0] = a[4]; a10.thread_elements()[1] = a[5];
+  a11.thread_elements()[0] = a[6]; a11.thread_elements()[1] = a[7];
+  b00.thread_elements()[0] = b0[0]; b00.thread_elements()[1] = b0[1];
+  b01.thread_elements()[0] = b0[2]; b01.thread_elements()[1] = b0[3];
+  b10.thread_elements()[0] = b0[4]; b10.thread_elements()[1] = b0[5];
+  b11.thread_elements()[0] = b0[6]; b11.thread_elements()[1] = b0[7];
+  c00.thread_elements()[0] = b1[0]; c00.thread_elements()[1] = b1[1];
+  c01.thread_elements()[0] = b1[2]; c01.thread_elements()[1] = b1[3];
+  c10.thread_elements()[0] = b1[4]; c10.thread_elements()[1] = b1[5];
+  c11.thread_elements()[0] = b1[6]; c11.thread_elements()[1] = b1[7];
+  d00.thread_elements()[0] = lo[0]; d00.thread_elements()[1] = lo[1];
+  d01.thread_elements()[0] = lo[2]; d01.thread_elements()[1] = lo[3];
+  d10.thread_elements()[0] = lo[4]; d10.thread_elements()[1] = lo[5];
+  d11.thread_elements()[0] = lo[6]; d11.thread_elements()[1] = lo[7];
+  e00.thread_elements()[0] = hi[0]; e00.thread_elements()[1] = hi[1];
+  e01.thread_elements()[0] = hi[2]; e01.thread_elements()[1] = hi[3];
+  e10.thread_elements()[0] = hi[4]; e10.thread_elements()[1] = hi[5];
+  e11.thread_elements()[0] = hi[6]; e11.thread_elements()[1] = hi[7];
+  simdgroup_multiply_accumulate(d00, a00, b00, d00);
+  simdgroup_multiply_accumulate(d01, a00, b01, d01);
+  simdgroup_multiply_accumulate(d10, a10, b00, d10);
+  simdgroup_multiply_accumulate(d11, a10, b01, d11);
+  simdgroup_multiply_accumulate(e00, a00, c00, e00);
+  simdgroup_multiply_accumulate(e01, a00, c01, e01);
+  simdgroup_multiply_accumulate(e10, a10, c00, e10);
+  simdgroup_multiply_accumulate(e11, a10, c01, e11);
+  simdgroup_multiply_accumulate(d00, a01, b10, d00);
+  simdgroup_multiply_accumulate(d01, a01, b11, d01);
+  simdgroup_multiply_accumulate(d10, a11, b10, d10);
+  simdgroup_multiply_accumulate(d11, a11, b11, d11);
+  simdgroup_multiply_accumulate(e00, a01, c10, e00);
+  simdgroup_multiply_accumulate(e01, a01, c11, e01);
+  simdgroup_multiply_accumulate(e10, a11, c10, e10);
+  simdgroup_multiply_accumulate(e11, a11, c11, e11);
+  lo[0] = d00.thread_elements()[0]; lo[1] = d00.thread_elements()[1];
+  lo[2] = d01.thread_elements()[0]; lo[3] = d01.thread_elements()[1];
+  lo[4] = d10.thread_elements()[0]; lo[5] = d10.thread_elements()[1];
+  lo[6] = d11.thread_elements()[0]; lo[7] = d11.thread_elements()[1];
+  hi[0] = e00.thread_elements()[0]; hi[1] = e00.thread_elements()[1];
+  hi[2] = e01.thread_elements()[0]; hi[3] = e01.thread_elements()[1];
+  hi[4] = e10.thread_elements()[0]; hi[5] = e10.thread_elements()[1];
+  hi[6] = e11.thread_elements()[0]; hi[7] = e11.thread_elements()[1];
+}
+#undef INK2S_COL
+#endif
+} // namespace ink2s_nax
+
+// 64 rows x 64 cols (4x2 simdgroups, 16x32x16 NAX / simdgroup_matrix, 16 FP32 acc regs/thread) BF16->FP32->BF16 projection.
+[[max_total_threads_per_threadgroup(256)]]
+kernel void tf_ink2_small_dense_nax(
+    const device bfloat* X [[buffer(0)]], const device bfloat* W [[buffer(1)]],
+    constant InkSmallDenseTiledArgs& a [[buffer(2)]], device bfloat* Y [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint g [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  const uint r0 = tg.x * 64u, n0 = tg.y * 64u;
+  if (r0 >= a.rows || n0 >= a.n) return;
+
+  threadgroup bfloat s_x[64][68];
+  threadgroup bfloat s_w[64][68];
+  const uint m_sg = g >> 1, n_sg = g & 1u;
+  const bool sg_active = (r0 + m_sg * 16u < a.rows) && (n0 + n_sg * 32u < a.n);
+  const short2 home = ink2s_nax::frag_home(ushort(lane));
+  ink2s_nax::frag<float> acc_lo = ink2s_nax::frag<float>(0.0f);
+  ink2s_nax::frag<float> acc_hi = ink2s_nax::frag<float>(0.0f);
+
+  const uint sub_r = tid >> 3u, sub_c = (tid & 7u) * 8u;
+  const bfloat4 zero4 = bfloat4(bfloat(0.0f));
+
+  for (uint col = 0u; col < a.k; col += 64u) {
+    INK2S_UNROLL
+    for (uint rp = 0u; rp < 64u; rp += 32u) {
+      const uint rr = sub_r + rp;
+      if (r0 + rr < a.rows) {
+        const device bfloat* xp = X + ulong(r0 + rr) * a.k + col + sub_c;
+        *reinterpret_cast<threadgroup bfloat4*>(&s_x[rr][sub_c]) = *(const device bfloat4*)xp;
+        *reinterpret_cast<threadgroup bfloat4*>(&s_x[rr][sub_c + 4u]) = *(const device bfloat4*)(xp + 4u);
+      } else {
+        *reinterpret_cast<threadgroup bfloat4*>(&s_x[rr][sub_c]) = zero4;
+        *reinterpret_cast<threadgroup bfloat4*>(&s_x[rr][sub_c + 4u]) = zero4;
+      }
+      if (n0 + rr < a.n) {
+        const device bfloat* wp = W + ulong(n0 + rr) * a.k + col + sub_c;
+        *reinterpret_cast<threadgroup bfloat4*>(&s_w[rr][sub_c]) = *(const device bfloat4*)wp;
+        *reinterpret_cast<threadgroup bfloat4*>(&s_w[rr][sub_c + 4u]) = *(const device bfloat4*)(wp + 4u);
+      } else {
+        *reinterpret_cast<threadgroup bfloat4*>(&s_w[rr][sub_c]) = zero4;
+        *reinterpret_cast<threadgroup bfloat4*>(&s_w[rr][sub_c + 4u]) = zero4;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_active) {
+      INK2S_UNROLL
+      for (int ks = 0; ks < 64; ks += 16) {
+        ink2s_nax::frag<bfloat> fa, fb0, fb1;
+        ink2s_nax::frag_get(fa, &s_x[0][0], 68, int(m_sg * 16u), ks, home);
+        ink2s_nax::frag_get_t(fb0, &s_w[0][0], 68, int(n_sg * 32u), ks, home);
+        ink2s_nax::frag_get_t(fb1, &s_w[0][0], 68, int(n_sg * 32u + 16u), ks, home);
+        ink2s_nax::mma_16x32_nt(acc_lo, acc_hi, fa, fb0, fb1);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (sg_active) {
+    ink2s_nax::frag_put_in<bfloat>(acc_lo, Y, a.ldy, r0 + m_sg * 16u, n0 + n_sg * 32u, home, a.rows, a.n);
+    ink2s_nax::frag_put_in<bfloat>(acc_hi, Y, a.ldy, r0 + m_sg * 16u, n0 + n_sg * 32u + 16u, home, a.rows, a.n);
   }
 }

@@ -205,10 +205,11 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
     h.clock = .{ .io = io };
     h.core = lanes.Engine.init(gpa, &h.config, if (h.drafted) |*d| d.backend() else h.metal.backend(), h.clock.clock());
     errdefer h.core.deinit();
+    const chunk_invariant = h.metal.isChunkInvariant();
     h.host = api.LaneHost.init(gpa, io, &h.core, .{
         .lanes = o.lanes,
         .context_window = @intCast(window),
-        .prefill_step = st.prompt_rows,
+        .prefill_step = if (chunk_invariant) 0 else st.prompt_rows,
         .decode_share = o.decode_share,
         .structures = true,
         .logprobs = true,
@@ -228,7 +229,10 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
     h.cache_cap = if (o.prompt_cache_gib) |g| @intFromFloat(g * (1 << 30)) else budget;
     if (h.cache_cap > 0) {
         const M = backend.Metal;
-        const rules: api.prompt_cache.Rules = .{ .lookahead = 0, .planned = true, .grid = st.prompt_rows, .min_prompt = 0, .tail = true };
+        const rules: api.prompt_cache.Rules = if (chunk_invariant)
+            .{ .lookahead = 0, .planned = false, .chunk = st.prompt_rows, .chunk_starts = false, .min_prompt = 0, .tail = true }
+        else
+            .{ .lookahead = 0, .planned = true, .grid = st.prompt_rows, .min_prompt = 0, .tail = true };
         h.cache = api.prompt_cache.Store.init(gpa, .{
             .ptr = h.metal,
             .vtable = &.{ .bytes = M.snapBytes, .save = M.snapSave, .restore = M.snapRestore, .drop = M.snapDrop },

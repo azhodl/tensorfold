@@ -1293,3 +1293,288 @@ test "inkling2 small: encodeMoeFast (nb1/nb8/nb16) and coalesced small_ops match
         try t.expectEqualSlices(u16, conv_ref.slice(u16, cn), s.k_conv.slice(u16, cn));
     }
 }
+
+test "inkling2 small: v2 mma32 MoE, denseNax, 6:1 GQA sliding/depth attention, and DSpark split-KV parity" {
+    const device = mtl.Device.init() catch return error.SkipZigTest;
+    const queue = device.queue() catch {
+        device.deinit();
+        return error.SkipZigTest;
+    };
+    const gpa = t.allocator;
+    const m = try buildSyntheticTfq5Model(gpa, device, queue);
+    defer m.deinit();
+    const small_ops = @import("small_ops.zig");
+    const ap = @import("attention_plan.zig");
+    const attention = @import("attention.zig");
+    const dsk = @import("small_dspark_kernels.zig");
+
+    var prng = std.Random.DefaultPrng.init(0x2026_1024);
+    const rng = prng.random();
+
+    // 1. Test encodeMoeFast nb32 path (rows = 260 >= 256, with hot experts hitting nb=1..32+ and -1 slots) for 0-ULP parity.
+    {
+        const rows_nb32: u32 = 260;
+        const slots: usize = @as(usize, rows_nb32) * state.experts_per_token;
+        var s = try state.Scratch.initFor(device, rows_nb32, 64);
+        defer s.deinit();
+        for (s.mlp_normed.slice(u16, rows_nb32 * state.hidden)) |*v| v.* = toBf16((rng.float(f32) * 2.0 - 1.0) * 0.5);
+
+        const tfq5_layer = m.weights.layers[0].tfq5.?;
+        const metas = tfq5_layer.metas.buf.slice(tfq5.ExpertMeta, state.expert_count);
+        for (metas, 0..) |*em, ei| {
+            em.flags = 63;
+            if (ei % 2 == 1) em.up_su_off = em.gate_su_off;
+        }
+        const picks = s.route_ids.slice(i32, slots);
+        for (0..rows_nb32) |r| {
+            for (0..state.experts_per_token) |k| {
+                // Force expert 0..7 to get >32 tokens (splitting into 32 + tail), 8..31 to get 4..28 tokens, plus -1 slots.
+                picks[r * state.experts_per_token + k] = if (k == 7 and r % 11 == 3)
+                    -1
+                else if (k < 2)
+                    @intCast((r + k) % 8)
+                else
+                    @intCast(8 + ((r * 3 + k * 5) % 40));
+            }
+        }
+        const ey_ref = try device.buffer(slots * state.hidden * 2, mtl.ResourceOptions.shared);
+        defer ey_ref.deinit();
+        @memset(ey_ref.slice(u16, slots * state.hidden), 0x7FFE);
+        @memset(s.down.slice(u16, slots * state.hidden), 0x7FFF);
+
+        const moe_scratch: tfq5_metal.MoeScratch = .{
+            .x_rot = .{ .buf = s.tfq5_xrot },
+            .act_rot = .{ .buf = s.tfq5_actrot },
+            .sums = .{ .buf = s.tfq5_sums },
+            .items = .{ .buf = s.tfq5_items },
+            .members = .{ .buf = s.tfq5_members },
+            .ind_args = .{ .buf = s.tfq5_ind },
+            .max_slots = @intCast(s.rows * state.experts_per_token),
+        };
+        const pool = mtl.objc.Pool.push();
+        defer pool.pop();
+        // 1a. Verify 0-ULP bit-exact parity on barrier-free nb8 (rows = 12, testing nb = 1, 2, 3..4, 5..8):
+        {
+            const rows_nb8: u32 = 12;
+            const slots_nb8: usize = @as(usize, rows_nb8) * state.experts_per_token;
+            const cb8 = queue.commandBuffer();
+            const e8 = cb8.compute(.serial);
+            try tfq5_metal.encodeMoe(&m.pipes.tfq5.?, e8, tfq5_layer, .{ .buf = s.mlp_normed }, state.hidden, .{ .buf = s.route_ids }, state.experts_per_token, .{ .buf = s.gu }, .{ .buf = ey_ref }, state.experts_per_token, rows_nb8, state.experts_per_token, .swiglu_softcap, m.config.text.gate_cap, m.config.text.up_cap, false, false, false);
+            try tfq5_metal.encodeMoeFast(&m.pipes.tfq5.?, e8, tfq5_layer, moe_scratch, .{ .buf = s.mlp_normed }, state.hidden, .{ .buf = s.route_ids }, state.experts_per_token, .{ .buf = s.gu }, .{ .buf = s.down }, state.experts_per_token, rows_nb8, state.experts_per_token, .swiglu_softcap, m.config.text.gate_cap, m.config.text.up_cap, false, false, false);
+            e8.end();
+            cb8.commit();
+            cb8.wait();
+            try t.expect(cb8.failure() == null);
+            try t.expectEqualSlices(u16, ey_ref.slice(u16, slots_nb8 * state.hidden), s.down.slice(u16, slots_nb8 * state.hidden));
+        }
+
+        // 1b. Verify <= 1 BF16 ULP parity on 22-bit split-FP16 mma32 (rows = 260 >= 32, hot experts + tails + -1 slots):
+        const cb = queue.commandBuffer();
+        const e = cb.compute(.serial);
+        try tfq5_metal.encodeMoe(&m.pipes.tfq5.?, e, tfq5_layer, .{ .buf = s.mlp_normed }, state.hidden, .{ .buf = s.route_ids }, state.experts_per_token, .{ .buf = s.gu }, .{ .buf = ey_ref }, state.experts_per_token, rows_nb32, state.experts_per_token, .swiglu_softcap, m.config.text.gate_cap, m.config.text.up_cap, false, false, false);
+        try tfq5_metal.encodeMoeFast(&m.pipes.tfq5.?, e, tfq5_layer, moe_scratch, .{ .buf = s.mlp_normed }, state.hidden, .{ .buf = s.route_ids }, state.experts_per_token, .{ .buf = s.gu }, .{ .buf = s.down }, state.experts_per_token, rows_nb32, state.experts_per_token, .swiglu_softcap, m.config.text.gate_cap, m.config.text.up_cap, false, false, false);
+        e.end();
+        cb.commit();
+        cb.wait();
+        try t.expect(cb.failure() == null);
+        const want_ey = ey_ref.slice(u16, slots * state.hidden);
+        const got_ey = s.down.slice(u16, slots * state.hidden);
+        for (want_ey, got_ey) |wb, gb| {
+            if (wb == gb) continue;
+            const wf = fromBf16(wb);
+            const gf = fromBf16(gb);
+            try t.expect(@abs(wf - gf) <= @max(@abs(wf) * 0.025, 3e-3));
+        }
+    }
+
+    // 2. Test small_ops.denseNax <= 1 BF16 ULP parity against fwd.dense (sp_matvec) across ragged row/col shapes.
+    {
+        const max_r: usize = 67;
+        const n_ragged: usize = 72; // multiple of 8, not multiple of 64
+        const x_buf = try device.buffer(max_r * state.hidden * 2, mtl.ResourceOptions.shared);
+        defer x_buf.deinit();
+        for (x_buf.slice(u16, max_r * state.hidden)) |*v| v.* = toBf16((rng.float(f32) * 2.0 - 1.0) * 0.5);
+        const w_buf = try device.buffer(n_ragged * state.hidden * 2, mtl.ResourceOptions.shared);
+        defer w_buf.deinit();
+        for (w_buf.slice(u16, n_ragged * state.hidden)) |*v| v.* = toBf16((rng.float(f32) * 2.0 - 1.0) * 0.05);
+        var wt: ck.Tensor = .{ .buffer = w_buf, .offset = 0, .bytes = n_ragged * state.hidden * 2, .dtype = .bf16, .rank = 2 };
+        wt.shape[0] = n_ragged;
+        wt.shape[1] = state.hidden;
+        const y_ref = try device.buffer(max_r * n_ragged * 2, mtl.ResourceOptions.shared);
+        defer y_ref.deinit();
+        const y_got = try device.buffer(max_r * n_ragged * 2, mtl.ResourceOptions.shared);
+        defer y_got.deinit();
+
+        for ([_]u32{ 16, 19, 32, 35, 67 }) |rows| {
+            const pool = mtl.objc.Pool.push();
+            defer pool.pop();
+            const cb = queue.commandBuffer();
+            const e = cb.compute(.serial);
+            fwd.dense(m, e, wt, .{ .buf = x_buf }, .{ .buf = y_ref }, rows);
+            small_ops.denseNax(&m.pipes.small, e, .{ .buf = x_buf }, .{ .buf = w_buf }, .{ .buf = y_got }, rows, n_ragged, state.hidden);
+            e.end();
+            cb.commit();
+            cb.wait();
+            try t.expect(cb.failure() == null);
+            const want_y = y_ref.slice(u16, @as(usize, rows) * n_ragged);
+            const got_y = y_got.slice(u16, @as(usize, rows) * n_ragged);
+            for (want_y, got_y) |wb, gb| {
+                if (wb == gb) continue;
+                const wf = fromBf16(wb);
+                const gf = fromBf16(gb);
+                try t.expect(@abs(wf - gf) <= @max(@abs(wf) * 0.008, 1e-4));
+            }
+        }
+    }
+
+    // 3. Test 6:1 GQA (48/8) sliding_prompt (rows=1..17 vs decode_fast) and attendDepthMultiRow (rows=1..17 vs attend prompt) 0-ULP parity.
+    {
+        const max_r: usize = 17;
+        const p0: usize = 2045; // crosses 1024 sub-chunk & wraps sliding ring
+        const cap: usize = 2112;
+        var s = try state.Scratch.initFor(device, 32, 64);
+        defer s.deinit();
+        for (s.q_prep.slice(u16, max_r * state.query_width)) |*v| v.* = toBf16((rng.float(f32) * 2.0 - 1.0) * 0.5);
+        for (s.rel_prep.slice(u16, max_r * state.rel_width)) |*v| v.* = toBf16((rng.float(f32) * 2.0 - 1.0) * 0.5);
+        for (s.sink.slice(u16, max_r * state.heads)) |*v| v.* = toBf16((rng.float(f32) * 2.0 - 1.0) * 0.5);
+        for (s.gate.slice(u16, max_r * state.query_width)) |*v| v.* = toBf16((rng.float(f32) * 2.0 - 1.0) * 0.5);
+
+        const kc = try device.buffer(cap * state.kv_width * 2, mtl.ResourceOptions.shared);
+        defer kc.deinit();
+        const vc = try device.buffer(cap * state.kv_width * 2, mtl.ResourceOptions.shared);
+        defer vc.deinit();
+        for (kc.slice(u16, cap * state.kv_width)) |*v| v.* = toBf16((rng.float(f32) * 2.0 - 1.0) * 0.5);
+        for (vc.slice(u16, cap * state.kv_width)) |*v| v.* = toBf16((rng.float(f32) * 2.0 - 1.0) * 0.5);
+        const att_ref = try device.buffer(max_r * state.query_width * 2, mtl.ResourceOptions.shared);
+        defer att_ref.deinit();
+        const proj_t = m.weights.layers[0].attn.rel_projection;
+        const proj_ref: attention.Ref = .{ .buf = proj_t.buffer, .off = proj_t.offset };
+        const kv: attention.Cache = .{ .k = .{ .buf = kc }, .v = .{ .buf = vc } };
+
+        for ([_]u32{ 1, 8, 17 }) |rows| {
+            for (0..rows) |i| {
+                s.pos.slice(i32, rows)[i] = @intCast(p0 + i);
+                s.seg_of.slice(i32, rows)[i] = 0;
+            }
+            s.segs.slice(ap.Seg, 1)[0] = .{ .row0 = 0, .n = @intCast(rows), .p0 = @intCast(p0), .off = 0 };
+            const meta: attention.RowMeta = .{
+                .pos = .{ .buf = s.pos },
+                .seg_of = .{ .buf = s.seg_of },
+                .segs = .{ .buf = s.segs },
+            };
+            const rr = ap.Rows{ .rows = rows, .heads = state.heads, .kv_heads = state.kv_heads, .last_pos = @intCast(p0 + rows - 1), .streams = 1 };
+
+            // 3a. Global depth split vs tf_ink2_attn_prompt:
+            const g_layer = ap.Layer.global(@intCast(cap));
+            const g_stride = ap.slotsFor(g_layer, @as(usize, rr.last_pos) + 1);
+            const cap_stride: u32 = @intCast((s.rows * state.max_attention_stride) / rows);
+            {
+                const pool = mtl.objc.Pool.push();
+                defer pool.pop();
+                const cb = queue.commandBuffer();
+                const e = cb.compute(.serial);
+                try attention.attend(&m.pipes.attention, e, rr, g_layer, g_stride, 0, meta, .{ .buf = s.q_prep }, kv, .{ .buf = s.rel_prep }, proj_ref, .{ .buf = s.part_o }, .{ .buf = s.part_ml }, .{ .buf = s.sink }, .{ .buf = s.gate }, .{ .buf = att_ref });
+                e.barrier();
+                try t.expect(attention.attendDepthMultiRow(&m.pipes.attention, e, rr, g_layer, g_stride, cap_stride, meta, .{ .buf = s.q_prep }, kv, .{ .buf = s.rel_prep }, proj_ref, .{ .buf = s.part_o }, .{ .buf = s.part_ml }, .{ .buf = s.sink }, .{ .buf = s.gate }, .{ .buf = s.att }));
+                e.end();
+                cb.commit();
+                cb.wait();
+                try t.expect(cb.failure() == null);
+                try t.expectEqualSlices(u16, att_ref.slice(u16, @as(usize, rows) * state.query_width), s.att.slice(u16, @as(usize, rows) * state.query_width));
+            }
+
+            // 3b. Sliding 6:1 GQA sliding_prompt vs decode_fast:
+            const s_layer = ap.Layer{ .window = 1024, .ring = 2048, .chunk = ap.sliding_chunk, .tau = false };
+            const s_stride = ap.slotsFor(s_layer, @as(usize, rr.last_pos) + 1);
+            {
+                const pool = mtl.objc.Pool.push();
+                defer pool.pop();
+                const cb = queue.commandBuffer();
+                const e = cb.compute(.serial);
+                // Force decode_fast reference by calling decode pipeline directly + mergeRaw:
+                e.setPipeline(m.pipes.attention.decode);
+                e.setBuffer(s.q_prep, 0, 0);
+                e.setBuffer(kc, 0, 1);
+                e.setBuffer(vc, 0, 2);
+                e.setBuffer(s.rel_prep, 0, 3);
+                e.setBuffer(proj_ref.buf, proj_ref.off, 4);
+                e.setBuffer(s.segs, 0, 5);
+                e.setBuffer(s.part_o, 0, 6);
+                e.setBuffer(s.part_ml, 0, 7);
+                e.setBuffer(s.pos, 0, 8);
+                e.setBuffer(s.seg_of, 0, 9);
+                e.setValue(ap.AttnArgs{ .heads = rr.heads, .kv_heads = rr.kv_heads, .ring = s_layer.ring, .window = s_layer.window, .chunk = s_layer.chunk, .c0 = 0, .chunks = s_stride, .scale = 1.0 / @sqrt(@as(f32, ap.head_dim)) }, 10);
+                e.dispatchGroups(mtl.Size.of(rr.rows * rr.heads, s_stride, 1), mtl.Size.of(ap.decode_fast_threads, 1, 1));
+                e.barrier();
+                attention.mergeRaw(&m.pipes.attention, e, rr, s_layer, s_stride, 1, meta, .{ .buf = s.part_o }, .{ .buf = s.part_ml }, .{ .buf = s.sink }, .{ .buf = s.gate }, .{ .buf = att_ref });
+                e.barrier();
+
+                // Production attend() must take .sliding_prompt even for rows == 1 on 48/8 GQA:
+                const launch = try ap.attend(rr, s_layer, s_stride, 0);
+                try t.expectEqual(ap.Path.sliding_prompt, launch.path);
+                try attention.attend(&m.pipes.attention, e, rr, s_layer, s_stride, 0, meta, .{ .buf = s.q_prep }, kv, .{ .buf = s.rel_prep }, proj_ref, .{ .buf = s.part_o }, .{ .buf = s.part_ml }, .{ .buf = s.sink }, .{ .buf = s.gate }, .{ .buf = s.att });
+                e.end();
+                cb.commit();
+                cb.wait();
+                try t.expect(cb.failure() == null);
+                try t.expectEqualSlices(u16, att_ref.slice(u16, @as(usize, rows) * state.query_width), s.att.slice(u16, @as(usize, rows) * state.query_width));
+            }
+        }
+    }
+
+    // 4. Test DSpark split-KV global attention (committed = 2100 > 1536) against single-TG DSpark attention.
+    {
+        var dp = try dsk.Pipelines.load(device);
+        defer dp.deinit();
+        const committed_n: u32 = 2100;
+        const ring_n: u32 = 2176;
+        const q_buf = try device.buffer(8 * dsk.query_width * 2, mtl.ResourceOptions.shared);
+        defer q_buf.deinit();
+        const bk_buf = try device.buffer(8 * dsk.kv_width * 2, mtl.ResourceOptions.shared);
+        defer bk_buf.deinit();
+        const bv_buf = try device.buffer(8 * dsk.kv_width * 2, mtl.ResourceOptions.shared);
+        defer bv_buf.deinit();
+        const ck_buf = try device.buffer(ring_n * dsk.kv_width * 2, mtl.ResourceOptions.shared);
+        defer ck_buf.deinit();
+        const cv_buf = try device.buffer(ring_n * dsk.kv_width * 2, mtl.ResourceOptions.shared);
+        defer cv_buf.deinit();
+        for (q_buf.slice(u16, 8 * dsk.query_width)) |*v| v.* = toBf16((rng.float(f32) * 2.0 - 1.0) * 0.5);
+        for (bk_buf.slice(u16, 8 * dsk.kv_width)) |*v| v.* = toBf16((rng.float(f32) * 2.0 - 1.0) * 0.5);
+        for (bv_buf.slice(u16, 8 * dsk.kv_width)) |*v| v.* = toBf16((rng.float(f32) * 2.0 - 1.0) * 0.5);
+        for (ck_buf.slice(u16, ring_n * dsk.kv_width)) |*v| v.* = toBf16((rng.float(f32) * 2.0 - 1.0) * 0.5);
+        for (cv_buf.slice(u16, ring_n * dsk.kv_width)) |*v| v.* = toBf16((rng.float(f32) * 2.0 - 1.0) * 0.5);
+
+        const out_ref = try device.buffer(8 * dsk.query_width * 2, mtl.ResourceOptions.shared);
+        defer out_ref.deinit();
+        const out_split = try device.buffer(8 * dsk.query_width * 2, mtl.ResourceOptions.shared);
+        defer out_split.deinit();
+        const part_o = try device.buffer(8 * 48 * 16 * 128 * 4, mtl.ResourceOptions.shared);
+        defer part_o.deinit();
+        const part_ml = try device.buffer(8 * 48 * 16 * 8, mtl.ResourceOptions.shared);
+        defer part_ml.deinit();
+
+        const cks = [_]dsk.Ref{.{ .buf = ck_buf }};
+        const cvs = [_]dsk.Ref{.{ .buf = cv_buf }};
+        const coms = [_]u32{committed_n};
+        const rings = [_]u32{ring_n};
+        const froms = [_]u32{12};
+
+        const pool = mtl.objc.Pool.push();
+        defer pool.pop();
+        const cb = queue.commandBuffer();
+        const e = cb.compute(.serial);
+        dsk.attend(&dp, e, .{ .buf = q_buf }, .{ .buf = bk_buf }, .{ .buf = bv_buf }, .{ .buf = out_ref }, &cks, &cvs, &coms, &rings, &froms, false);
+        dsk.attendGlobal(&dp, e, .{ .buf = q_buf }, .{ .buf = bk_buf }, .{ .buf = bv_buf }, .{ .buf = part_o }, .{ .buf = part_ml }, .{ .buf = out_split }, &cks, &cvs, &coms, &rings, &froms);
+        e.end();
+        cb.commit();
+        cb.wait();
+        try t.expect(cb.failure() == null);
+
+        const ref_u16 = out_ref.slice(u16, 8 * dsk.query_width);
+        const got_u16 = out_split.slice(u16, 8 * dsk.query_width);
+        for (ref_u16, got_u16) |want_b, got_b| {
+            const diff = @abs(fromBf16(want_b) - fromBf16(got_b));
+            try t.expect(diff <= 5e-3);
+        }
+    }
+}

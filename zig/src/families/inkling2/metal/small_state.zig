@@ -8,8 +8,8 @@ const small_plan = @import("inkling2_small_ops_plan");
 
 pub const window_rows = 16;
 pub const batch_rows = 32;
-pub const prompt_rows = 256;
-pub const max_rows = 256;
+pub const prompt_rows = 1024;
+pub const max_rows = 1024;
 pub const max_segments = batch_rows;
 pub const max_attention_stride = 64;
 pub const hidden = small_plan.hidden;
@@ -385,5 +385,5 @@ pub const Scratch = struct {
 };
 
 comptime {
-    if (sliding_ring != 1280 or conv_bytes != 3244032) @compileError("Inkling 2 Small cache geometry drift");
+    if (sliding_ring != 2048 or conv_bytes != 3244032) @compileError("Inkling 2 Small cache geometry drift");
 }

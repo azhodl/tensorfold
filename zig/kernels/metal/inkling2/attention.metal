@@ -386,7 +386,7 @@ inline void ink_slide_step(float dot_score, float bias, float scale, float4 vv, 
   top = next;
 }
 
-// 2 rows x 3 GQA heads = 6 active simdgroups per 256-thread group; all 8 simdgroups stage 32-key tiles.
+// 2 rows x 3 GQA heads (Mini) or 1 row x 6 GQA heads (Small) = 6 active simdgroups; all 8 stage 32-key tiles.
 [[max_total_threads_per_threadgroup(256)]]
 kernel void tf_ink2_attn_sliding_prompt(const device bfloat* q [[buffer(0)]], const device bfloat* kc [[buffer(1)]],
     const device bfloat* vc [[buffer(2)]], const device bfloat* rel [[buffer(3)]],
@@ -397,12 +397,14 @@ kernel void tf_ink2_attn_sliding_prompt(const device bfloat* q [[buffer(0)]], co
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   (void)rseg;
   threadgroup bfloat4 ks[SLIDE_TILE_K * (D / 4)], vs[SLIDE_TILE_K * (D / 4)];
-  if (a.heads != a.kv_heads * SLIDE_G) return;
+  if (a.heads != a.kv_heads * SLIDE_G && a.heads != a.kv_heads * 6u) return;
+  const uint slide_g = a.heads / a.kv_heads;
+  const uint slide_tg_rows = 6u / slide_g;
   const InkSeg s = segs[0];
-  const uint row0 = tg.x * SLIDE_TG_ROWS, kvh = tg.y, c = a.c0 + tg.z;
-  const uint local_r = sg / SLIDE_G, g = sg % SLIDE_G, row = row0 + local_r;
+  const uint row0 = tg.x * slide_tg_rows, kvh = tg.y, c = a.c0 + tg.z;
+  const uint local_r = sg / slide_g, g = sg % slide_g, row = row0 + local_r;
   uint tg_from = 0xffffffffu, tg_to = 0;
-  for (uint r = 0; r < SLIDE_TG_ROWS; ++r) {
+  for (uint r = 0; r < slide_tg_rows; ++r) {
     const uint rr = row0 + r;
     if (rr >= uint(s.n)) break;
     const uint rp = uint(rpos[rr]), rlo = ink_slide_lo(a.window, rp);
@@ -413,7 +415,7 @@ kernel void tf_ink2_attn_sliding_prompt(const device bfloat* q [[buffer(0)]], co
     }
   }
   if (tg_from >= tg_to) return;
-  const bool row_live = sg < SLIDE_TG_ROWS * SLIDE_G && row < uint(s.n);
+  const bool row_live = sg < slide_tg_rows * slide_g && row < uint(s.n);
   const uint pos = row_live ? uint(rpos[row]) : 0;
   const uint lo = row_live ? ink_slide_lo(a.window, pos) : 0;
   const uint row_first = a.window ? lo / a.chunk : a.c0;
@@ -421,7 +423,7 @@ kernel void tf_ink2_attn_sliding_prompt(const device bfloat* q [[buffer(0)]], co
   const uint from = chunk_live ? max(lo, c * a.chunk) : 1;
   const uint to = chunk_live ? min(pos + 1, (c + 1) * a.chunk) : 0;
   const size_t head = s.off + size_t(kvh) * a.ring * D;
-  const size_t prow = size_t(row) * a.heads + kvh * SLIDE_G + g;
+  const size_t prow = size_t(row) * a.heads + kvh * slide_g + g;
   const float4 qv = chunk_live ? float4(*(const device bfloat4*)(q + prow * D + lane * 4)) : float4(0);
   const bool has_rel = chunk_live && from < to && (pos - (to - 1)) < EXTENT;
   const float r_lane = (has_rel && lane < REL) ? float(rel[prow * REL + lane]) : 0.0f;

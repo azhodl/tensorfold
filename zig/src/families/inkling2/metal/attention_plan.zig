@@ -82,8 +82,14 @@ pub fn usePrompt(r: Rows, l: Layer, stride: u32, slots: usize) bool {
     if (l.window > 0) return r.prompt and r.streams == 1;
     return r.streams == 1 and !split(r, stride, slots);
 }
+pub fn slidingTgRows(r: Rows) u32 {
+    return if (r.kv_heads > 0 and r.heads == r.kv_heads * 6) 1 else sliding_prompt_tg_rows;
+}
 pub fn useSlidingPrompt(r: Rows, l: Layer) bool {
-    return l.window > 0 and r.streams == 1 and r.rows >= sliding_prompt_min_rows and r.kv_heads > 0 and r.heads == r.kv_heads * 3;
+    if (l.window == 0 or r.streams != 1 or r.kv_heads == 0) return false;
+    if (r.heads == r.kv_heads * 3) return r.rows >= sliding_prompt_min_rows;
+    if (r.heads == r.kv_heads * 6) return r.rows >= 1;
+    return false;
 }
 pub fn partialSlot(l: Layer, c: usize, pos: usize) ?usize {
     const lo = if (l.window > 0) (pos + 1) -| l.window else 0;
@@ -110,7 +116,7 @@ pub fn attendSlidingPrompt(r: Rows, l: Layer, stride: u32) error{Inkling2Partial
     const min_lo = if (l.window > 0) (first_pos + 1) -| l.window else 0;
     const c0 = min_lo / l.chunk;
     const c1 = r.last_pos / l.chunk;
-    const blocks = std.math.divCeil(u32, r.rows, sliding_prompt_tg_rows) catch unreachable;
+    const blocks = std.math.divCeil(u32, r.rows, slidingTgRows(r)) catch unreachable;
     return .{
         .path = .sliding_prompt,
         .grid = .{ blocks, r.kv_heads, c1 - c0 + 1 },

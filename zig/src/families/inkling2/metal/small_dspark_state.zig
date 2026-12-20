@@ -14,7 +14,8 @@ pub const fusions_count: usize = 6;
 pub const vocabulary: usize = 200058;
 pub const block: usize = 8;
 pub const max_streams: usize = 8;
-pub const absorb_rows: usize = 64;
+pub const absorb_rows: usize = 256;
+pub const max_attn_splits: usize = 16;
 pub const local_ring: usize = std.mem.alignForward(usize, 1024 + block, 128);
 pub const tap_row_bytes: usize = 8 * hidden * 2;
 pub const Tail = struct { buf: mtl.Buffer, off: usize = 0 };
@@ -25,9 +26,9 @@ comptime {
 }
 
 const fields = [_][]const u8{
-    "ids",    "resid", "next_resid", "x",           "y",          "q_raw",     "k_raw",     "v_raw", "q",     "kb",         "vb", "attn",
-    "gate",   "up",    "act",        "base",        "fused",      "ck",        "cv",        "kappa", "state", "next_state", "z",  "lambda",
-    "logits", "held",  "probs",      "group_stats", "sample_tok", "sample_ck", "sample_ci",
+    "ids",    "resid", "next_resid", "x",           "y",          "q_raw",     "k_raw",     "v_raw",       "q",            "kb",         "vb", "attn",
+    "gate",   "up",    "act",        "base",        "fused",      "ck",        "cv",        "kappa",       "state",        "next_state", "z",  "lambda",
+    "logits", "held",  "probs",      "group_stats", "sample_tok", "sample_ck", "sample_ci", "attn_part_o", "attn_part_ml",
 };
 
 fn sizesFor(vocab_n: usize) [fields.len]usize {
@@ -36,6 +37,8 @@ fn sizesFor(vocab_n: usize) [fields.len]usize {
     const a = absorb_rows;
     const b = 2;
     const groups = (vocab_n + 255) / 256;
+    const q_heads = query / 128;
+    const part_slots = r * q_heads * max_attn_splits;
     return .{
         s * 4,           r * hidden * b,                 r * hidden * b,            r * hidden * b,            r * hidden * b,
         r * query * b,   r * kv * b,                     r * kv * b,                r * query * b,             r * kv * b,
@@ -43,7 +46,7 @@ fn sizesFor(vocab_n: usize) [fields.len]usize {
         r * vocab_n * b, fusions_count * a * hidden * b, layers_count * a * kv * b, layers_count * a * kv * b, (block - 1) * s * 3 * rank * 4,
         s * rank * b,    s * rank * b,                   s * 3 * rank * b,          s * rank * b,              s * vocab_n * b,
         s * block * 4,   s * block * 4,                  s * groups * 16,           s * 4,                     s * 32 * 64 * 4,
-        s * 32 * 64 * 4,
+        s * 32 * 64 * 4, part_slots * 128 * 4,           part_slots * 8,
     };
 }
 
@@ -90,6 +93,8 @@ pub const Scratch = struct {
     sample_tok: mtl.Buffer,
     sample_ck: mtl.Buffer,
     sample_ci: mtl.Buffer,
+    attn_part_o: mtl.Buffer,
+    attn_part_ml: mtl.Buffer,
 
     pub fn init(device: mtl.Device) !Scratch {
         return initFor(device, vocabulary);

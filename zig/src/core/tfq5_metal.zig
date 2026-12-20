@@ -210,11 +210,19 @@ pub const MoePipelines = struct {
     down_nb8: mtl.Pipeline,
     gu_nb16: mtl.Pipeline,
     down_nb16: mtl.Pipeline,
+    gu_mma32: mtl.Pipeline,
+    down_mma32: mtl.Pipeline,
 
     pub fn load(device: mtl.Device) !MoePipelines {
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
-        const lib = try mtl.Library.fromSource(device, sources.core_tfq5_moe, mtl.CompileOptions.mlx());
+        const prefix = "#define TF_ENABLE_NAX 1\n";
+        const owned = if (device.tensorUnits())
+            try std.mem.concat(std.heap.page_allocator, u8, &.{ prefix, sources.core_tfq5_moe })
+        else
+            null;
+        defer if (owned) |buf| std.heap.page_allocator.free(buf);
+        const lib = try mtl.Library.fromSource(device, owned orelse sources.core_tfq5_moe, mtl.CompileOptions.mlx());
         defer lib.deinit();
         const names = [_][:0]const u8{
             "tf_tfq5_moe_gu_swiglu",
@@ -229,8 +237,10 @@ pub const MoePipelines = struct {
             "tf_tfq5_moe_down_nb8",
             "tf_tfq5_moe_gu_nb16",
             "tf_tfq5_moe_down_nb16",
+            "tf_tfq5_moe_gu_mma32",
+            "tf_tfq5_moe_down_mma32",
         };
-        const req_threads = [_]usize{ 256, 256, 256, 256, 32, 32, 256, 256, 256, 256, 256, 256 };
+        const req_threads = [_]usize{ 256, 256, 256, 256, 32, 32, 256, 256, 256, 256, 256, 256, 256, 256 };
         var pipes: [names.len]mtl.Pipeline = undefined;
         var made: usize = 0;
         errdefer for (pipes[0..made]) |p| p.deinit();
@@ -252,6 +262,8 @@ pub const MoePipelines = struct {
             .down_nb8 = pipes[9],
             .gu_nb16 = pipes[10],
             .down_nb16 = pipes[11],
+            .gu_mma32 = pipes[12],
+            .down_mma32 = pipes[13],
         };
     }
 
@@ -662,8 +674,8 @@ pub fn encodeMoeFast(
         return;
     }
 
-    const use_nb16 = rows >= 32;
-    const grp_cap: u32 = if (use_nb16) 16 else 8;
+    const use_mma32 = rows >= 64;
+    const grp_cap: u32 = if (use_mma32) 32 else 8;
 
     e.setPipeline(p.group_picks);
     e.setBuffer(picks.buf, picks.off, 0);
@@ -685,7 +697,7 @@ pub fn encodeMoeFast(
     e.dispatchGroups(.{ .width = layer.dims >> 7, .height = slots }, .{ .width = 32 });
     e.barrier();
 
-    e.setPipeline(if (use_nb16) p.gu_nb16 else p.gu_nb8);
+    e.setPipeline(if (use_mma32) p.gu_mma32 else p.gu_nb8);
     e.setBuffer(layer.words.buf, layer.words.off, 0);
     e.setBuffer(layer.scales.buf, layer.scales.off, 1);
     e.setBuffer(layer.metas.buf, layer.metas.off, 2);
@@ -710,7 +722,7 @@ pub fn encodeMoeFast(
     e.dispatchGroups(.{ .width = layer.inter >> 7, .height = slots }, .{ .width = 32 });
     e.barrier();
 
-    e.setPipeline(if (use_nb16) p.down_nb16 else p.down_nb8);
+    e.setPipeline(if (use_mma32) p.down_mma32 else p.down_nb8);
     e.setBuffer(layer.words.buf, layer.words.off, 0);
     e.setBuffer(layer.scales.buf, layer.scales.off, 1);
     e.setBuffer(layer.su_sv.buf, layer.su_sv.off, 2);

@@ -165,9 +165,14 @@ pub const Metal = struct {
         return self.tap_gen;
     }
 
+    pub fn isChunkInvariant(self: *const Metal) bool {
+        return self.model.pipes.dense_mma == null and self.model.isTfq5();
+    }
+
     pub fn backend(self: *Metal) be.Backend {
         return .{
             .keep_full_lone = true,
+            .chunk_invariant = self.isChunkInvariant(),
             .ptr = self,
             .vtable = &.{
                 .prefill = prefillFn,

@@ -128,11 +128,15 @@ fn dref(x_: Ref) dense_mma.Ref {
     return .{ .buf = x_.buf, .off = x_.off };
 }
 
-fn project(m: *const Model, e: mtl.ComputeEncoder, weight: ck.Tensor, input: Ref, out: Ref, rows: usize) void {
+pub fn project(m: *const Model, e: mtl.ComputeEncoder, weight: ck.Tensor, input: Ref, out: Ref, rows: usize) void {
     const n: u32 = @intCast(weight.shape[weight.rank - 2]);
-    const call = dense_mma.Call{ .rows = @intCast(rows), .n = n, .k = @intCast(weight.shape[weight.rank - 1]), .ldy = n };
+    const k: u32 = @intCast(weight.shape[weight.rank - 1]);
+    const call = dense_mma.Call{ .rows = @intCast(rows), .n = n, .k = k, .ldy = n };
     if (m.pipes.dense_mma) |mma| {
         if (dense_mma.Mma.serves(call)) return mma.launch(e, dref(input), .{ .buf = weight.buffer, .off = weight.offset }, dref(out), call);
+    }
+    if (m.pipes.dense_tiled != null and rows >= 32 and dense_mma.Tiled.valid(call)) {
+        return small_ops.denseNax(&m.pipes.small, e, input, r(weight), out, @intCast(rows), n, k);
     }
     if (m.pipes.dense_tiled) |tiled| {
         if (dense_mma.Tiled.serves(call)) return tiled.launch(e, dref(input), .{ .buf = weight.buffer, .off = weight.offset }, dref(out), call);
@@ -236,8 +240,24 @@ fn attendSegments(m: *const Model, e: mtl.ComputeEncoder, s: *state.Scratch, v: 
         const kv = attention.Cache{ .k = a(cache.keys(v.cache_slot)), .v = a(cache.values(v.cache_slot)) };
         convInputForAttention(m, e, s, cache, v, base, rows, true);
         convInputForAttention(m, e, s, cache, v, base, rows, false);
-        attention.prep(&m.pipes.attention, e, rr, layer, prep, meta, .{ a(at(s.q_raw, base * state.query_width * 2)), a(at(s.k_conv, base * state.kv_width * 2)), a(at(s.v_conv, base * state.kv_width * 2)), a(at(s.rel_raw, base * state.rel_width * 2)) }, .{ a(r(m.weights.layers[v.layer].attn.q_scale)), a(r(m.weights.layers[v.layer].attn.rel_scale)) }, a(at(s.q_prep, base * state.query_width * 2)), a(at(s.rel_prep, base * state.rel_width * 2)), kv);
-        try attention.attend(&m.pipes.attention, e, rr, layer, state.max_attention_stride, 0, meta, a(at(s.q_prep, base * state.query_width * 2)), kv, a(at(s.rel_prep, base * state.rel_width * 2)), a(r(m.weights.layers[v.layer].attn.rel_projection)), a(at(s.part_o, base * state.heads * state.max_attention_stride * ap.head_dim * 4)), a(at(s.part_ml, base * state.heads * state.max_attention_stride * 8)), a(at(s.sink, base * state.heads * 2)), a(at(s.gate, base * state.query_width * 2)), a(at(s.att, base * state.query_width * 2)));
+        const stride = ap.slotsFor(layer, @as(usize, rr.last_pos) + 1);
+        if (stride > state.max_attention_stride) return error.Inkling2Partials;
+        const capacity_stride: u32 = if (segments.len == 1)
+            @intCast((s.rows * state.max_attention_stride) / rows)
+        else
+            state.max_attention_stride;
+        const q_ref = a(at(s.q_prep, base * state.query_width * 2));
+        const rel_ref = a(at(s.rel_prep, base * state.rel_width * 2));
+        const proj_ref = a(r(m.weights.layers[v.layer].attn.rel_projection));
+        const po_ref = a(at(s.part_o, base * state.heads * state.max_attention_stride * ap.head_dim * 4));
+        const pml_ref = a(at(s.part_ml, base * state.heads * state.max_attention_stride * 8));
+        const sink_ref = a(at(s.sink, base * state.heads * 2));
+        const gate_ref = a(at(s.gate, base * state.query_width * 2));
+        const att_ref = a(at(s.att, base * state.query_width * 2));
+        attention.prep(&m.pipes.attention, e, rr, layer, prep, meta, .{ a(at(s.q_raw, base * state.query_width * 2)), a(at(s.k_conv, base * state.kv_width * 2)), a(at(s.v_conv, base * state.kv_width * 2)), a(at(s.rel_raw, base * state.rel_width * 2)) }, .{ a(r(m.weights.layers[v.layer].attn.q_scale)), a(r(m.weights.layers[v.layer].attn.rel_scale)) }, q_ref, rel_ref, kv);
+        if (!attention.attendDepthMultiRow(&m.pipes.attention, e, rr, layer, stride, capacity_stride, meta, q_ref, kv, rel_ref, proj_ref, po_ref, pml_ref, sink_ref, gate_ref, att_ref)) {
+            try attention.attend(&m.pipes.attention, e, rr, layer, stride, 0, meta, q_ref, kv, rel_ref, proj_ref, po_ref, pml_ref, sink_ref, gate_ref, att_ref);
+        }
         base += rows;
     }
 }
