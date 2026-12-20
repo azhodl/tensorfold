@@ -17,12 +17,12 @@ const Gpu = struct {
     lib: mtl.Library,
     k: family.kernels.Kernels,
 
-    fn init() !Gpu {
+    fn init(gpa: A) !Gpu {
         const device = try mtl.Device.init();
         errdefer device.deinit();
         const queue = device.queue4() catch try device.queue();
         errdefer queue.deinit();
-        const lib = try mtl.Library.fromBytes(device, metallib_mod.bytes);
+        const lib = try family.runtime_sources.loadLibrary(gpa, device, metallib_mod.bytes);
         errdefer lib.deinit();
         const k = try family.kernels.Kernels.init(device, lib);
         return .{ .device = device, .queue = queue, .lib = lib, .k = k };
@@ -297,7 +297,7 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     const pool = mtl.objc.Pool.push();
     defer pool.pop();
 
-    h.gpu = try Gpu.init();
+    h.gpu = try Gpu.init(gpa);
     const gpu = &h.gpu.?;
     {
         const load_pool = mtl.objc.Pool.push();

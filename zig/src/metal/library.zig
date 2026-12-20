@@ -51,8 +51,12 @@ test "MLX's language version follows the OS" {
     try std.testing.expect(objc.osVersion().major >= 11);
 }
 
+pub const max_units = 32;
+
 pub const Library = struct {
     id: Id,
+    extra_len: u8 = 0,
+    extra: [max_units - 1]Id = undefined,
 
     /// A metallib file on disk.
     pub fn fromFile(device: Device, path: []const u8) Error!Library {
@@ -78,6 +82,18 @@ pub const Library = struct {
     /// Metal source compiled now with `options`.
     pub fn fromSource(device: Device, source: []const u8, options: CompileOptions) Error!Library {
         return fromSourceImpl(device, source, options, true, null);
+    }
+    /// Multiple independent Metal source units compiled now with `options` into one logical `Library`.
+    pub fn fromSources(device: Device, sources: []const []const u8, options: CompileOptions) Error!Library {
+        if (sources.len == 0 or sources.len > max_units) return error.LibraryLoad;
+        var out = try fromSource(device, sources[0], options);
+        errdefer out.deinit();
+        for (sources[1..]) |src| {
+            const unit = try fromSource(device, src, options);
+            out.extra[out.extra_len] = unit.id;
+            out.extra_len += 1;
+        }
+        return out;
     }
     /// The same compile, for callers whose expected failure must not log an error.
     pub fn fromSourceNoLog(device: Device, source: []const u8, options: CompileOptions) Error!Library {
@@ -115,14 +131,17 @@ pub const Library = struct {
     fn functionImpl(self: Library, name: []const u8, quiet: bool) Error!Id {
         const str = objc.string(name);
         defer objc.release(str);
-        return objc.msg(?Id, self.id, "newFunctionWithName:", .{str}) orelse {
-            if (!quiet) std.log.err("no function {s} in the library", .{name});
-            return error.NoFunction;
-        };
+        if (objc.msg(?Id, self.id, "newFunctionWithName:", .{str})) |fn_id| return fn_id;
+        for (self.extra[0..self.extra_len]) |unit_id| {
+            if (objc.msg(?Id, unit_id, "newFunctionWithName:", .{str})) |fn_id| return fn_id;
+        }
+        if (!quiet) std.log.err("no function {s} in the library", .{name});
+        return error.NoFunction;
     }
 
     pub fn deinit(self: Library) void {
         objc.release(self.id);
+        for (self.extra[0..self.extra_len]) |unit_id| objc.release(unit_id);
     }
 };
 

@@ -24,9 +24,11 @@ pub const dflash2_probs = @import("dflash2_probs.zig");
 pub const dflash2_forward = @import("dflash2_forward.zig");
 pub const dflash2 = @import("dflash2.zig");
 pub const vision = @import("vision.zig");
+pub const runtime_sources = @import("runtime_sources.zig");
 
 test {
     _ = @import("kernels_abi.zig");
+    _ = runtime_sources;
     _ = backend_tree;
     _ = config;
     _ = @import("kernels_load.zig");

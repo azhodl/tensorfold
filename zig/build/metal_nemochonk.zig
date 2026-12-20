@@ -18,6 +18,23 @@ pub fn metallib(b: *std.Build, flags: []const []const u8) std.Build.LazyPath {
     return out;
 }
 
+fn sourcesModule(b: *std.Build) *std.Build.Module {
+    const wf = b.addWriteFiles();
+    var code: std.ArrayList(u8) = .empty;
+    code.appendSlice(b.allocator, "pub const headers = [_][]const u8{\n") catch @panic("OOM");
+    for (lists.nemochonk_headers) |hdr| {
+        _ = wf.addCopyFile(b.path(b.fmt("{s}/{s}", .{ lists.nemochonk_dir, hdr })), hdr);
+        code.appendSlice(b.allocator, b.fmt("    @embedFile(\"{s}\"),\n", .{hdr})) catch @panic("OOM");
+    }
+    code.appendSlice(b.allocator, "};\npub const kernels = [_][]const u8{\n") catch @panic("OOM");
+    for (lists.nemochonk_kernels) |name| {
+        _ = wf.addCopyFile(b.path(b.fmt("{s}/{s}", .{ lists.nemochonk_dir, name })), name);
+        code.appendSlice(b.allocator, b.fmt("    @embedFile(\"{s}\"),\n", .{name})) catch @panic("OOM");
+    }
+    code.appendSlice(b.allocator, "};\n") catch @panic("OOM");
+    return b.createModule(.{ .root_source_file = wf.add("nemochonk_sources.zig", code.items) });
+}
+
 pub fn module(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
@@ -33,6 +50,7 @@ pub fn module(
         .link_libc = true,
         .imports = &.{
             .{ .name = "metal", .module = metal },
+            .{ .name = "nemochonk_sources", .module = sourcesModule(b) },
             .{ .name = "core_bridge", .module = b.createModule(.{
                 .root_source_file = b.path("zig/src/families/nemochonk/core_bridge.zig"),
                 .target = target,
