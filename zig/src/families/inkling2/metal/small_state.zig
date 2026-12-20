@@ -272,12 +272,13 @@ fn copyGpu(queue: mtl.Queue, from: mtl.Buffer, from_off: usize, to: mtl.Buffer, 
 }
 
 pub const fields = [_][]const u8{
-    "ids",          "pos",           "seg_of",  "segs",   "p",          "blocks",    "partial",
-    "ar",           "mlp_ar",        "q_norm",  "k_norm", "v_norm",     "q_raw",     "k_raw",
-    "v_raw",        "rel_raw",       "sink",    "gate",   "k_conv",     "v_conv",    "q_prep",
-    "rel_prep",     "part_o",        "part_ml", "att",    "attn_dense", "attn_conv", "mlp_normed",
-    "route_ids",    "route_weights", "gu_raw",  "gu",     "down",       "mlp_out",   "mlp_conv",
-    "exl3_scratch", "logits_all",
+    "ids",          "pos",          "seg_of",        "segs",      "p",           "blocks",    "partial",
+    "ar",           "mlp_ar",       "q_norm",        "k_norm",    "v_norm",      "q_raw",     "k_raw",
+    "v_raw",        "rel_raw",      "sink",          "gate",      "k_conv",      "v_conv",    "q_prep",
+    "rel_prep",     "part_o",       "part_ml",       "att",       "attn_dense",  "attn_conv", "mlp_normed",
+    "route_scores", "route_ids",    "route_weights", "gu_raw",    "gu",          "down",      "mlp_out",
+    "mlp_conv",     "exl3_scratch", "logits_all",    "tfq5_xrot", "tfq5_actrot", "tfq5_sums", "tfq5_items",
+    "tfq5_members", "tfq5_ind",
 };
 
 fn sizes(rows: usize, vocab: usize) [fields.len]usize {
@@ -287,14 +288,16 @@ fn sizes(rows: usize, vocab: usize) [fields.len]usize {
     const kv = kv_width;
     const bf = 2;
     const fp = 4;
-    const exl3_b = exl3_proj.scratchBytes(h, h, r * experts_per_token) catch unreachable;
+    const slots = r * experts_per_token;
+    const exl3_b = exl3_proj.scratchBytes(h, h, slots) catch unreachable;
     return .{
-        r * 4,                     r * 4,                                               r * 4,                                     max_segments * @sizeOf(ap.Seg),            r * h * bf,                     r * block_slots * h * bf, r * h * fp,
-        3 * r * h * fp,            r * h * fp,                                          r * h * bf,                                r * h * bf,                                r * h * bf,                     r * q * bf,               r * kv * bf,
-        r * kv * bf,               r * rel_width * bf,                                  r * heads * bf,                            r * q * bf,                                r * kv * bf,                    r * kv * bf,              r * q * bf,
-        r * rel_width * bf,        r * heads * max_attention_stride * ap.head_dim * fp, r * heads * max_attention_stride * 2 * fp, r * q * bf,                                r * h * bf,                     r * h * bf,               r * h * bf,
-        r * experts_per_token * 4, r * experts_per_token * fp,                          r * experts_per_token * h * bf,            r * experts_per_token * intermediate * bf, r * experts_per_token * h * bf, r * h * bf,               r * h * bf,
-        exl3_b,                    r * vocab * fp,
+        r * 4,                 r * 4,                                               r * 4,                                     max_segments * @sizeOf(ap.Seg), r * h * bf,                r * block_slots * h * bf,      r * h * fp,
+        3 * r * h * fp,        r * h * fp,                                          r * h * bf,                                r * h * bf,                     r * h * bf,                r * q * bf,                    r * kv * bf,
+        r * kv * bf,           r * rel_width * bf,                                  r * heads * bf,                            r * q * bf,                     r * kv * bf,               r * kv * bf,                   r * q * bf,
+        r * rel_width * bf,    r * heads * max_attention_stride * ap.head_dim * fp, r * heads * max_attention_stride * 2 * fp, r * q * bf,                     r * h * bf,                r * h * bf,                    r * h * bf,
+        r * expert_count * fp, slots * 4,                                           slots * fp,                                slots * h * bf,                 slots * intermediate * bf, slots * h * bf,                r * h * bf,
+        r * h * bf,            exl3_b,                                              r * vocab * fp,                            slots * 2 * h * fp,             slots * intermediate * fp, slots * 2 * intermediate * fp, slots * 16,
+        slots * 4,             64,
     };
 }
 
@@ -333,6 +336,7 @@ pub const Scratch = struct {
     attn_dense: mtl.Buffer,
     attn_conv: mtl.Buffer,
     mlp_normed: mtl.Buffer,
+    route_scores: mtl.Buffer,
     route_ids: mtl.Buffer,
     route_weights: mtl.Buffer,
     gu_raw: mtl.Buffer,
@@ -342,6 +346,12 @@ pub const Scratch = struct {
     mlp_conv: mtl.Buffer,
     exl3_scratch: mtl.Buffer,
     logits_all: mtl.Buffer,
+    tfq5_xrot: mtl.Buffer,
+    tfq5_actrot: mtl.Buffer,
+    tfq5_sums: mtl.Buffer,
+    tfq5_items: mtl.Buffer,
+    tfq5_members: mtl.Buffer,
+    tfq5_ind: mtl.Buffer,
     taps: ?mtl.Buffer = null,
     rows: usize,
     vocab: usize,

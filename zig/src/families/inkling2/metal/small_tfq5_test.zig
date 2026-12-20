@@ -1138,3 +1138,158 @@ test "inkling2 small: on-disk TFQ5 + model.visual checkpoint loads cleanly and i
         try t.expect(std.math.isFinite(fromBf16(bits)));
     }
 }
+
+test "inkling2 small: encodeMoeFast (nb1/nb8/nb16) and coalesced small_ops match reference bit for bit" {
+    const device = mtl.Device.init() catch return error.SkipZigTest;
+    const queue = device.queue() catch {
+        device.deinit();
+        return error.SkipZigTest;
+    };
+    const gpa = t.allocator;
+    const m = try buildSyntheticTfq5Model(gpa, device, queue);
+    defer m.deinit();
+    const small_ops = @import("small_ops.zig");
+
+    // Enable full su+sv flags (63 = gate/up/down su+sv with distinct gate_su != up_su) on even experts and shared su on odd.
+    const tfq5_layer = m.weights.layers[0].tfq5.?;
+    const metas = tfq5_layer.metas.buf.slice(tfq5.ExpertMeta, state.expert_count);
+    for (metas, 0..) |*em, ei| {
+        em.flags = 63;
+        if (ei % 2 == 1) em.up_su_off = em.gate_su_off;
+    }
+
+    const max_r: usize = 35;
+    var s = try state.Scratch.initFor(device, max_r, 197);
+    defer s.deinit();
+    var prng = std.Random.DefaultPrng.init(0xFA57_4608);
+    const rng = prng.random();
+    for (s.mlp_normed.slice(u16, max_r * state.hidden)) |*v| v.* = toBf16((rng.float(f32) * 2.0 - 1.0) * 0.5);
+
+    const ey_ref = try device.buffer(max_r * state.experts_per_token * state.hidden * 2, mtl.ResourceOptions.shared);
+    defer ey_ref.deinit();
+    const moe_scratch: tfq5_metal.MoeScratch = .{
+        .x_rot = .{ .buf = s.tfq5_xrot },
+        .act_rot = .{ .buf = s.tfq5_actrot },
+        .sums = .{ .buf = s.tfq5_sums },
+        .items = .{ .buf = s.tfq5_items },
+        .members = .{ .buf = s.tfq5_members },
+        .ind_args = .{ .buf = s.tfq5_ind },
+        .max_slots = @intCast(s.rows * state.experts_per_token),
+    };
+
+    for ([_]u32{ 1, 9, 35 }) |rows| {
+        const slots: usize = @as(usize, rows) * state.experts_per_token;
+        const picks_i32 = s.route_ids.slice(i32, slots);
+        for (0..rows) |r| {
+            for (0..state.experts_per_token) |k| {
+                // Cluster picks onto hot experts while also exercising invalid -1 slots.
+                picks_i32[r * state.experts_per_token + k] = if (k == 7 and r % 5 == 2)
+                    -1
+                else
+                    @intCast((k * 3 + (r % 3) * 2) % 16);
+            }
+        }
+        @memset(s.down.slice(u16, slots * state.hidden), 0x7FFF);
+        @memset(ey_ref.slice(u16, slots * state.hidden), 0x7FFE);
+
+        const pool = mtl.objc.Pool.push();
+        defer pool.pop();
+        const cb = queue.commandBuffer();
+        const e = cb.compute(.serial);
+        try tfq5_metal.encodeMoe(
+            &m.pipes.tfq5.?,
+            e,
+            tfq5_layer,
+            .{ .buf = s.mlp_normed },
+            state.hidden,
+            .{ .buf = s.route_ids },
+            state.experts_per_token,
+            .{ .buf = s.gu },
+            .{ .buf = ey_ref },
+            state.experts_per_token,
+            rows,
+            state.experts_per_token,
+            .swiglu_softcap,
+            m.config.text.gate_cap,
+            m.config.text.up_cap,
+            false,
+            false,
+            false,
+        );
+        try tfq5_metal.encodeMoeFast(
+            &m.pipes.tfq5.?,
+            e,
+            tfq5_layer,
+            moe_scratch,
+            .{ .buf = s.mlp_normed },
+            state.hidden,
+            .{ .buf = s.route_ids },
+            state.experts_per_token,
+            .{ .buf = s.gu },
+            .{ .buf = s.down },
+            state.experts_per_token,
+            rows,
+            state.experts_per_token,
+            .swiglu_softcap,
+            m.config.text.gate_cap,
+            m.config.text.up_cap,
+            false,
+            false,
+            false,
+        );
+        e.end();
+        cb.commit();
+        cb.wait();
+        try t.expect(cb.failure() == null);
+        try t.expectEqualSlices(u16, ey_ref.slice(u16, slots * state.hidden), s.down.slice(u16, slots * state.hidden));
+    }
+
+    // Coalesced logits (r1/r4/r8/r16/r32), routerCoalesced (including ties & NaN), and convDynamicCoalesced 0-ULP parity.
+    const vocab_ragged: u32 = 197;
+    const unembed_buf = try device.buffer(@as(usize, vocab_ragged) * state.hidden * 2, mtl.ResourceOptions.shared);
+    defer unembed_buf.deinit();
+    for (unembed_buf.slice(u16, @as(usize, vocab_ragged) * state.hidden)) |*v| v.* = toBf16((rng.float(f32) * 2.0 - 1.0) * 0.05);
+    const log_ref = try device.buffer(max_r * vocab_ragged * 4, mtl.ResourceOptions.shared);
+    defer log_ref.deinit();
+
+    const ids_ref = try device.buffer(max_r * state.experts_per_token * 4, mtl.ResourceOptions.shared);
+    defer ids_ref.deinit();
+    const wts_ref = try device.buffer(max_r * state.experts_per_token * 4, mtl.ResourceOptions.shared);
+    defer wts_ref.deinit();
+
+    const taps_buf = try device.buffer((max_r + 3) * state.kv_width * 2, mtl.ResourceOptions.shared);
+    defer taps_buf.deinit();
+    for (taps_buf.slice(u16, (max_r + 3) * state.kv_width)) |*v| v.* = toBf16((rng.float(f32) * 2.0 - 1.0) * 0.25);
+    const conv_ref = try device.buffer(max_r * state.kv_width * 2, mtl.ResourceOptions.shared);
+    defer conv_ref.deinit();
+    const dconv = m.weights.layers[5].attn.k_conv.dynamic;
+
+    for ([_]u32{ 1, 3, 7, 9, 17, 35 }) |rows| {
+        const pool = mtl.objc.Pool.push();
+        defer pool.pop();
+        const cb = queue.commandBuffer();
+        const e = cb.compute(.serial);
+        small_ops.logits(&m.pipes.small, e, .{ .buf = s.mlp_normed }, .{ .buf = unembed_buf }, .{ .buf = log_ref }, rows, vocab_ragged);
+        small_ops.logitsCoalesced(&m.pipes.small, e, .{ .buf = s.mlp_normed }, .{ .buf = unembed_buf }, .{ .buf = s.logits_all }, rows, vocab_ragged);
+
+        const rw = m.weights.layers[0].router_weight;
+        const rb = m.weights.layers[0].router_bias;
+        small_ops.router(&m.pipes.small, e, .{ .buf = s.mlp_normed }, .{ .buf = rw.buffer, .off = rw.offset }, .{ .buf = rb.buffer, .off = rb.offset }, .{ .buf = ids_ref }, .{ .buf = wts_ref }, rows);
+        small_ops.routerCoalesced(&m.pipes.small, e, .{ .buf = s.mlp_normed }, .{ .buf = rw.buffer, .off = rw.offset }, .{ .buf = rb.buffer, .off = rb.offset }, .{ .buf = s.route_scores }, .{ .buf = s.route_ids }, .{ .buf = s.route_weights }, rows);
+
+        small_ops.convDynamic(&m.pipes.small, e, .{ .buf = taps_buf }, .{ .buf = s.mlp_normed }, .{ .buf = dconv.static_w.buffer, .off = dconv.static_w.offset }, .{ .buf = dconv.projection.buffer, .off = dconv.projection.offset }, .{ .buf = conv_ref }, rows, state.kv_width);
+        small_ops.convDynamicCoalesced(&m.pipes.small, e, .{ .buf = taps_buf }, .{ .buf = s.mlp_normed }, .{ .buf = dconv.static_w.buffer, .off = dconv.static_w.offset }, .{ .buf = dconv.projection.buffer, .off = dconv.projection.offset }, .{ .buf = s.k_conv }, rows, state.kv_width);
+        e.end();
+        cb.commit();
+        cb.wait();
+        try t.expect(cb.failure() == null);
+
+        const ln: usize = @as(usize, rows) * vocab_ragged;
+        try t.expectEqualSlices(u32, log_ref.slice(u32, ln), s.logits_all.slice(u32, ln));
+        const rn: usize = @as(usize, rows) * state.experts_per_token;
+        try t.expectEqualSlices(u32, ids_ref.slice(u32, rn), s.route_ids.slice(u32, rn));
+        try t.expectEqualSlices(u32, wts_ref.slice(u32, rn), s.route_weights.slice(u32, rn));
+        const cn: usize = @as(usize, rows) * state.kv_width;
+        try t.expectEqualSlices(u16, conv_ref.slice(u16, cn), s.k_conv.slice(u16, cn));
+    }
+}

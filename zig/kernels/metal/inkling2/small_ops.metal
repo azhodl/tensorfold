@@ -252,3 +252,349 @@ kernel void tf_ink2_small_capture_tap(
   const uint row = i / INK2_SMALL_H, d = i % INK2_SMALL_H;
   y[size_t(row) * INK2_SMALL_TAPS * INK2_SMALL_H + a.boundary * INK2_SMALL_H + d] = x[i];
 }
+
+// Coalesced multi-row logits: serial k=0..4607 summation matching ink2s_chain bit for bit.
+template <uint SG, uint RPSG>
+inline void ink2s_logits_coalesced(
+    const device bfloat* h, const device bfloat* unembed, device float* out,
+    uint rows, uint vocab, uint tid, uint sg, uint lane, uint2 tg,
+    threadgroup uint (&sh_w)[32][33], threadgroup float2 (&sh_h)[SG * RPSG][32]) {
+  constexpr uint TILE_R = SG * RPSG;
+  const uint v0 = tg.x * 32u;
+  if (v0 >= vocab) return;
+  const uint r_start = tg.y * TILE_R;
+  const uint r_end = min(r_start + TILE_R, rows);
+  if (r_start >= r_end) return;
+  const uint sub = tid >> 3u, col4 = (tid & 7u) << 2u, v = v0 + lane;
+  constexpr uint ROW_STEP = (SG * 4u) < 32u ? (SG * 4u) : 32u;
+  float acc[RPSG];
+  for (uint rr = 0u; rr < RPSG; ++rr) acc[rr] = 0.0f;
+  const uint row_base = r_start + sg * RPSG;
+  const bool sg_active = row_base < r_end;
+  for (uint k_step = 0u; k_step < 72u; ++k_step) {
+    const uint d_bf = k_step * 64u;
+    for (uint b = 0u; b < 32u; b += ROW_STEP) {
+      const uint vr = b + sub;
+      if (vr < 32u) {
+        const uint4 wv = (v0 + vr < vocab)
+            ? *(const device uint4*)(unembed + size_t(v0 + vr) * INK2_SMALL_H + d_bf + (col4 << 1u))
+            : uint4(0u);
+        sh_w[vr][col4 + 0u] = wv.x;
+        sh_w[vr][col4 + 1u] = wv.y;
+        sh_w[vr][col4 + 2u] = wv.z;
+        sh_w[vr][col4 + 3u] = wv.w;
+      }
+    }
+    for (uint rr = 0u; rr < RPSG; ++rr) {
+      const uint r = sg * RPSG + rr;
+      const uint hx = (r_start + r < r_end)
+          ? *(const device uint*)(h + size_t(r_start + r) * INK2_SMALL_H + d_bf + (lane << 1u))
+          : 0u;
+      sh_h[r][lane] = float2(as_type<float>(hx << 16u), as_type<float>(hx & 0xffff0000u));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_active) {
+      for (uint j = 0u; j < 32u; ++j) {
+        const uint w = sh_w[lane][j];
+        const float w0 = as_type<float>(w << 16u);
+        const float w1 = as_type<float>(w & 0xffff0000u);
+        for (uint rr = 0u; rr < RPSG; ++rr) {
+          const float2 hv = sh_h[sg * RPSG + rr][j];
+          acc[rr] = (acc[rr] + w0 * hv.x) + w1 * hv.y;
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (v < vocab && sg_active) {
+    for (uint rr = 0u; rr < RPSG; ++rr) {
+      const uint row = row_base + rr;
+      if (row < r_end) {
+        const float rounded = float(bfloat(acc[rr]));
+        out[size_t(row) * vocab + v] = ink2s_cap(rounded, 30.0f);
+      }
+    }
+  }
+}
+
+[[max_total_threads_per_threadgroup(32)]]
+kernel void tf_ink2_small_coalesced_logits_r1(
+    const device bfloat* h [[buffer(0)]], const device bfloat* unembed [[buffer(1)]],
+    device float* out [[buffer(2)]], constant InkSmallLogitArgs& a [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
+  threadgroup uint sh_w[32][33];
+  threadgroup float2 sh_h[1][32];
+  ink2s_logits_coalesced<1, 1>(h, unembed, out, a.rows, a.vocab, tid, sg, lane, tg, sh_w, sh_h);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void tf_ink2_small_coalesced_logits_r4(
+    const device bfloat* h [[buffer(0)]], const device bfloat* unembed [[buffer(1)]],
+    device float* out [[buffer(2)]], constant InkSmallLogitArgs& a [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
+  threadgroup uint sh_w[32][33];
+  threadgroup float2 sh_h[4][32];
+  ink2s_logits_coalesced<4, 1>(h, unembed, out, a.rows, a.vocab, tid, sg, lane, tg, sh_w, sh_h);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void tf_ink2_small_coalesced_logits_r8(
+    const device bfloat* h [[buffer(0)]], const device bfloat* unembed [[buffer(1)]],
+    device float* out [[buffer(2)]], constant InkSmallLogitArgs& a [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
+  threadgroup uint sh_w[32][33];
+  threadgroup float2 sh_h[8][32];
+  ink2s_logits_coalesced<8, 1>(h, unembed, out, a.rows, a.vocab, tid, sg, lane, tg, sh_w, sh_h);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void tf_ink2_small_coalesced_logits_r16(
+    const device bfloat* h [[buffer(0)]], const device bfloat* unembed [[buffer(1)]],
+    device float* out [[buffer(2)]], constant InkSmallLogitArgs& a [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
+  threadgroup uint sh_w[32][33];
+  threadgroup float2 sh_h[16][32];
+  ink2s_logits_coalesced<8, 2>(h, unembed, out, a.rows, a.vocab, tid, sg, lane, tg, sh_w, sh_h);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void tf_ink2_small_coalesced_logits_r32(
+    const device bfloat* h [[buffer(0)]], const device bfloat* unembed [[buffer(1)]],
+    device float* out [[buffer(2)]], constant InkSmallLogitArgs& a [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
+  threadgroup uint sh_w[32][33];
+  threadgroup float2 sh_h[32][32];
+  ink2s_logits_coalesced<8, 4>(h, unembed, out, a.rows, a.vocab, tid, sg, lane, tg, sh_w, sh_h);
+}
+
+// Coalesced multi-row router dot-product + sigmoid matching ink2s_chain bit for bit.
+template <uint SG, uint RPSG>
+inline void ink2s_route_scores_coalesced(
+    const device bfloat* x, const device bfloat* weight, device float* scores_out,
+    uint rows, uint tid, uint sg, uint lane, uint2 tg,
+    threadgroup uint (&sh_w)[32][33], threadgroup float2 (&sh_x)[SG * RPSG][32]) {
+  constexpr uint TILE_R = SG * RPSG;
+  const uint e0 = tg.x * 32u;
+  if (e0 >= INK2_SMALL_EXPERTS) return;
+  const uint r_start = tg.y * TILE_R;
+  const uint r_end = min(r_start + TILE_R, rows);
+  if (r_start >= r_end) return;
+  const uint sub = tid >> 3u, col4 = (tid & 7u) << 2u, e = e0 + lane;
+  constexpr uint ROW_STEP = (SG * 4u) < 32u ? (SG * 4u) : 32u;
+  float acc[RPSG];
+  for (uint rr = 0u; rr < RPSG; ++rr) acc[rr] = 0.0f;
+  const uint row_base = r_start + sg * RPSG;
+  const bool sg_active = row_base < r_end;
+  for (uint k_step = 0u; k_step < 72u; ++k_step) {
+    const uint d_bf = k_step * 64u;
+    for (uint b = 0u; b < 32u; b += ROW_STEP) {
+      const uint er = b + sub;
+      if (er < 32u) {
+        const uint4 wv = *(const device uint4*)(weight + size_t(e0 + er) * INK2_SMALL_H + d_bf + (col4 << 1u));
+        sh_w[er][col4 + 0u] = wv.x;
+        sh_w[er][col4 + 1u] = wv.y;
+        sh_w[er][col4 + 2u] = wv.z;
+        sh_w[er][col4 + 3u] = wv.w;
+      }
+    }
+    for (uint rr = 0u; rr < RPSG; ++rr) {
+      const uint r = sg * RPSG + rr;
+      const uint xv = (r_start + r < r_end)
+          ? *(const device uint*)(x + size_t(r_start + r) * INK2_SMALL_H + d_bf + (lane << 1u))
+          : 0u;
+      sh_x[r][lane] = float2(as_type<float>(xv << 16u), as_type<float>(xv & 0xffff0000u));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_active) {
+      for (uint j = 0u; j < 32u; ++j) {
+        const uint w = sh_w[lane][j];
+        const float w0 = as_type<float>(w << 16u);
+        const float w1 = as_type<float>(w & 0xffff0000u);
+        for (uint rr = 0u; rr < RPSG; ++rr) {
+          const float2 hv = sh_x[sg * RPSG + rr][j];
+          acc[rr] = (acc[rr] + w0 * hv.x) + w1 * hv.y;
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (e < INK2_SMALL_EXPERTS && sg_active) {
+    for (uint rr = 0u; rr < RPSG; ++rr) {
+      const uint row = row_base + rr;
+      if (row < r_end) scores_out[size_t(row) * INK2_SMALL_EXPERTS + e] = ink2s_sigmoid(acc[rr]);
+    }
+  }
+}
+
+[[max_total_threads_per_threadgroup(32)]]
+kernel void tf_ink2_small_route_scores_r1(
+    const device bfloat* x [[buffer(0)]], const device bfloat* weight [[buffer(1)]],
+    device float* scores [[buffer(2)]], constant InkSmallRouteArgs& a [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
+  threadgroup uint sh_w[32][33];
+  threadgroup float2 sh_x[1][32];
+  ink2s_route_scores_coalesced<1, 1>(x, weight, scores, a.rows, tid, sg, lane, tg, sh_w, sh_x);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void tf_ink2_small_route_scores_r4(
+    const device bfloat* x [[buffer(0)]], const device bfloat* weight [[buffer(1)]],
+    device float* scores [[buffer(2)]], constant InkSmallRouteArgs& a [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
+  threadgroup uint sh_w[32][33];
+  threadgroup float2 sh_x[4][32];
+  ink2s_route_scores_coalesced<4, 1>(x, weight, scores, a.rows, tid, sg, lane, tg, sh_w, sh_x);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void tf_ink2_small_route_scores_r16(
+    const device bfloat* x [[buffer(0)]], const device bfloat* weight [[buffer(1)]],
+    device float* scores [[buffer(2)]], constant InkSmallRouteArgs& a [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
+  threadgroup uint sh_w[32][33];
+  threadgroup float2 sh_x[16][32];
+  ink2s_route_scores_coalesced<8, 2>(x, weight, scores, a.rows, tid, sg, lane, tg, sh_w, sh_x);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void tf_ink2_small_route_scores_r32(
+    const device bfloat* x [[buffer(0)]], const device bfloat* weight [[buffer(1)]],
+    device float* scores [[buffer(2)]], constant InkSmallRouteArgs& a [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
+  threadgroup uint sh_w[32][33];
+  threadgroup float2 sh_x[32][32];
+  ink2s_route_scores_coalesced<8, 4>(x, weight, scores, a.rows, tid, sg, lane, tg, sh_w, sh_x);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void tf_ink2_small_route_select(
+    const device float* scores_in [[buffer(0)]], const device float* bias [[buffer(1)]],
+    device uint* ids [[buffer(2)]], device float* weights [[buffer(3)]],
+    constant InkSmallRouteArgs& a [[buffer(4)]],
+    uint t [[thread_index_in_threadgroup]], uint row [[threadgroup_position_in_grid]]) {
+  if (row >= a.rows) return;
+  threadgroup float sc_buf[INK2_SMALL_EXPERTS], k_buf[INK2_SMALL_EXPERTS], chosen[8];
+  threadgroup uint picked[8], sel[INK2_SMALL_EXPERTS], nan_flag;
+  const device float* row_sc = scores_in + size_t(row) * INK2_SMALL_EXPERTS;
+  for (uint e = t; e < INK2_SMALL_EXPERTS; e += 256u) {
+    const float sc = row_sc[e];
+    sc_buf[e] = sc;
+    k_buf[e] = bias[e] + sc;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  bool found_nan = false;
+  for (uint e = t; e < INK2_SMALL_EXPERTS; e += 256u) {
+    uint rank = 0u;
+    for (uint f = 0u; f < INK2_SMALL_EXPERTS; ++f) {
+      found_nan = found_nan || isnan(k_buf[f]);
+      rank += (k_buf[f] > k_buf[e] || (k_buf[f] == k_buf[e] && f < e)) ? 1u : 0u;
+    }
+    sel[e] = rank < 8u ? 1u : 0u;
+  }
+  if (t == 0u) nan_flag = found_nan ? 1u : 0u;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (nan_flag != 0u) {
+    if (t == 0u) {
+      bool used[INK2_SMALL_EXPERTS] = {};
+      for (uint j = 0u; j < 8u; ++j) {
+        uint best = INK2_SMALL_EXPERTS;
+        for (uint e = 0u; e < INK2_SMALL_EXPERTS; ++e) if (!used[e]) {
+          if (best == INK2_SMALL_EXPERTS || k_buf[e] > k_buf[best]) best = e;
+        }
+        used[best] = true;
+        picked[j] = best;
+        chosen[j] = sc_buf[best];
+      }
+      for (uint j = 1u; j < 8u; ++j) {
+        uint id = picked[j];
+        float score = chosen[j];
+        uint k = j;
+        while (k > 0u && picked[k - 1u] > id) {
+          picked[k] = picked[k - 1u];
+          chosen[k] = chosen[k - 1u];
+          --k;
+        }
+        picked[k] = id;
+        chosen[k] = score;
+      }
+    }
+  } else {
+    for (uint e = t; e < INK2_SMALL_EXPERTS; e += 256u) if (sel[e] != 0u) {
+      uint at = 0u;
+      for (uint f = 0u; f < e; ++f) at += sel[f];
+      picked[at] = e;
+      chosen[at] = sc_buf[e];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (t < 8u) {
+    float den = 1e-20f;
+    for (uint j = 0u; j < 8u; ++j) den += chosen[j];
+    ids[row * 8u + t] = picked[t];
+    weights[row * 8u + t] = precise::divide(chosen[t], den) * 8.0f;
+  }
+}
+
+// Coalesced 8-row/TG dynamic short convolution matching ink2s_chain bit for bit.
+[[max_total_threads_per_threadgroup(256)]]
+kernel void tf_ink2_small_conv_dynamic_coalesced(
+    const device bfloat* taps [[buffer(0)]], const device bfloat* input [[buffer(1)]],
+    const device bfloat* static_w [[buffer(2)]], const device bfloat* projection [[buffer(3)]],
+    device bfloat* out [[buffer(4)]], constant InkSmallConvArgs& a [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint tg [[threadgroup_position_in_grid]]) {
+  const uint r_base = tg * 8u;
+  if (r_base >= a.rows) return;
+  const uint r = r_base + sg;
+  const bool sg_active = r < a.rows;
+  const uint pr = tid >> 3u, col4 = (tid & 7u) << 2u;
+
+  threadgroup uint sh_w[32][33];
+  threadgroup float2 sh_x[8][32];
+  threadgroup float sh_proj[8][32];
+
+  float acc = 0.0f;
+  for (uint k_step = 0u; k_step < 72u; ++k_step) {
+    const uint d_bf = k_step * 64u;
+    const uint4 wv = *(const device uint4*)(projection + size_t(pr) * INK2_SMALL_H + d_bf + (col4 << 1u));
+    sh_w[pr][col4 + 0u] = wv.x;
+    sh_w[pr][col4 + 1u] = wv.y;
+    sh_w[pr][col4 + 2u] = wv.z;
+    sh_w[pr][col4 + 3u] = wv.w;
+    const uint xv = sg_active ? *(const device uint*)(input + size_t(r) * INK2_SMALL_H + d_bf + (lane << 1u)) : 0u;
+    sh_x[sg][lane] = float2(as_type<float>(xv << 16u), as_type<float>(xv & 0xffff0000u));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_active) {
+      for (uint j = 0u; j < 32u; ++j) {
+        const uint w = sh_w[lane][j];
+        const float w0 = as_type<float>(w << 16u);
+        const float w1 = as_type<float>(w & 0xffff0000u);
+        const float2 hv = sh_x[sg][j];
+        acc = (acc + w0 * hv.x) + w1 * hv.y;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (sg_active) sh_proj[sg][lane] = float(bfloat(acc));
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg_active) {
+    for (uint c = lane; c < a.channels; c += 32u) {
+      float sum = float(taps[size_t(r + 3u) * a.channels + c]);
+      for (uint lag = 0u; lag < 4u; ++lag) {
+        const uint sw_idx = c + lag * a.channels;
+        const float w = float(static_w[sw_idx]) + sh_proj[sg][4u * (c / 128u) + lag];
+        sum += w * float(taps[size_t(r + 3u - lag) * a.channels + c]);
+      }
+      out[size_t(r) * a.channels + c] = bfloat(precise::divide(sum, 3.0f));
+    }
+  }
+}

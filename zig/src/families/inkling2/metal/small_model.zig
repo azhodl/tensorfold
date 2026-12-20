@@ -94,6 +94,8 @@ pub const Pipelines = struct {
     dense_multi: [3]mtl.Pipeline,
     norm: mtl.Pipeline,
     dense_mma: ?dense_file.Mma,
+    dense_tiled: ?dense_file.Tiled = null,
+    visit_dense: dense_file.VisitDense,
     runtime: [runtime_names.len]mtl.Pipeline,
 
     pub fn load(gpa: std.mem.Allocator, device: mtl.Device) !Pipelines {
@@ -147,6 +149,10 @@ pub const Pipelines = struct {
         }
         p.dense_mma = try dense_file.Mma.load(device);
         errdefer if (p.dense_mma) |mma| mma.deinit();
+        p.dense_tiled = try dense_file.Tiled.load(device);
+        errdefer if (p.dense_tiled) |tiled| tiled.deinit();
+        p.visit_dense = try dense_file.VisitDense.load(device);
+        errdefer p.visit_dense.deinit();
         {
             const lib = try mtl.Library.fromSource(device, sources.inkling2_runtime, mtl.CompileOptions.mlx());
             defer lib.deinit();
@@ -163,6 +169,8 @@ pub const Pipelines = struct {
 
     pub fn deinit(p: *Pipelines) void {
         for (p.runtime) |pipe| pipe.deinit();
+        p.visit_dense.deinit();
+        if (p.dense_tiled) |tiled| tiled.deinit();
         if (p.dense_mma) |mma| mma.deinit();
         p.norm.deinit();
         for (p.dense) |pipe| pipe.deinit();

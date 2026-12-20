@@ -185,30 +185,78 @@ pub const Pipelines = struct {
     }
 };
 
+pub const max_grouped_experts: u32 = 512;
+
+pub const MoeScratch = struct {
+    x_rot: Ref,
+    act_rot: Ref,
+    sums: Ref,
+    items: Ref,
+    members: Ref,
+    ind_args: Ref,
+    max_slots: u32,
+};
+
 pub const MoePipelines = struct {
     moe_gu: mtl.Pipeline,
     moe_down: mtl.Pipeline,
     own_picks: mtl.Pipeline,
+    group_picks: mtl.Pipeline,
+    prep_gu: mtl.Pipeline,
+    finish_gu_rot: mtl.Pipeline,
+    gu_nb1: mtl.Pipeline,
+    down_nb1: mtl.Pipeline,
+    gu_nb8: mtl.Pipeline,
+    down_nb8: mtl.Pipeline,
+    gu_nb16: mtl.Pipeline,
+    down_nb16: mtl.Pipeline,
 
     pub fn load(device: mtl.Device) !MoePipelines {
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
         const lib = try mtl.Library.fromSource(device, sources.core_tfq5_moe, mtl.CompileOptions.mlx());
         defer lib.deinit();
-        const moe_gu = try mtl.Pipeline.init(device, lib, "tf_tfq5_moe_gu_swiglu", false);
-        errdefer moe_gu.deinit();
-        const moe_down = try mtl.Pipeline.init(device, lib, "tf_tfq5_moe_down", false);
-        errdefer moe_down.deinit();
-        const own_picks = try mtl.Pipeline.init(device, lib, "tf_tfq5_moe_own_picks", false);
-        errdefer own_picks.deinit();
-        if (moe_gu.maxThreads() < 256 or moe_down.maxThreads() < 256) return error.UnsupportedTfq5Pipeline;
-        return .{ .moe_gu = moe_gu, .moe_down = moe_down, .own_picks = own_picks };
+        const names = [_][:0]const u8{
+            "tf_tfq5_moe_gu_swiglu",
+            "tf_tfq5_moe_down",
+            "tf_tfq5_moe_own_picks",
+            "tf_tfq5_moe_group_picks",
+            "tf_tfq5_moe_prep_gu",
+            "tf_tfq5_moe_finish_gu_rot",
+            "tf_tfq5_moe_gu_nb1",
+            "tf_tfq5_moe_down_nb1",
+            "tf_tfq5_moe_gu_nb8",
+            "tf_tfq5_moe_down_nb8",
+            "tf_tfq5_moe_gu_nb16",
+            "tf_tfq5_moe_down_nb16",
+        };
+        const req_threads = [_]usize{ 256, 256, 256, 256, 32, 32, 256, 256, 256, 256, 256, 256 };
+        var pipes: [names.len]mtl.Pipeline = undefined;
+        var made: usize = 0;
+        errdefer for (pipes[0..made]) |p| p.deinit();
+        for (names, req_threads, &pipes) |name, req, *slot| {
+            slot.* = try mtl.Pipeline.init(device, lib, name, false);
+            made += 1;
+            if (slot.maxThreads() < req) return error.UnsupportedTfq5Pipeline;
+        }
+        return .{
+            .moe_gu = pipes[0],
+            .moe_down = pipes[1],
+            .own_picks = pipes[2],
+            .group_picks = pipes[3],
+            .prep_gu = pipes[4],
+            .finish_gu_rot = pipes[5],
+            .gu_nb1 = pipes[6],
+            .down_nb1 = pipes[7],
+            .gu_nb8 = pipes[8],
+            .down_nb8 = pipes[9],
+            .gu_nb16 = pipes[10],
+            .down_nb16 = pipes[11],
+        };
     }
 
     pub fn deinit(self: *MoePipelines) void {
-        self.own_picks.deinit();
-        self.moe_down.deinit();
-        self.moe_gu.deinit();
+        inline for (@typeInfo(MoePipelines).@"struct".field_names) |name| @field(self, name).deinit();
     }
 };
 
@@ -514,6 +562,167 @@ pub fn encodeMoe(
     e.setBuffer(ey.buf, ey.off, 7);
     e.setValue(params, 8);
     e.dispatchGroups(.{ .width = layer.dims >> 7, .height = slots }, .{ .width = 256 });
+}
+
+/// Encodes pre-rotated barrier-free single-row (`rows == 1`) or indirect expert-grouped (`rows > 1`) exact FP32 TFQ5 MoE.
+pub fn encodeMoeFast(
+    p: *const MoePipelines,
+    e: mtl.ComputeEncoder,
+    layer: MoeLayer,
+    scratch: MoeScratch,
+    x: Ref,
+    x_stride: u32,
+    picks: Ref,
+    pick_stride: u32,
+    act_scratch: Ref,
+    ey: Ref,
+    out_slot_stride: u32,
+    rows: u32,
+    top_k: u32,
+    act_mode: tfq5.MoeActMode,
+    param0: f32,
+    param1: f32,
+    in_f32: bool,
+    out_f32: bool,
+    act_f32: bool,
+) !void {
+    if (rows == 0 or top_k == 0 or layer.dims == 0 or layer.inter == 0 or
+        (layer.dims % 128) != 0 or (layer.inter % 128) != 0 or x_stride < layer.dims)
+    {
+        return error.InvalidTfq5Geometry;
+    }
+    const slots_u64 = @as(u64, rows) * @as(u64, top_k);
+    if (slots_u64 > scratch.max_slots or (rows > 1 and layer.num_experts > max_grouped_experts)) {
+        return encodeMoe(p, e, layer, x, x_stride, picks, pick_stride, act_scratch, ey, out_slot_stride, rows, top_k, act_mode, param0, param1, in_f32, out_f32, act_f32);
+    }
+    const slots: usize = @intCast(slots_u64);
+    const flags: u32 = @as(u32, @intFromBool(in_f32)) |
+        (@as(u32, @intFromBool(out_f32)) << 1) |
+        (@as(u32, @intFromBool(act_f32)) << 2);
+    const params: MoeParams = .{
+        .rows = rows,
+        .dims = layer.dims,
+        .inter = layer.inter,
+        .experts = layer.num_experts,
+        .top_k = top_k,
+        .pick_stride = pick_stride,
+        .out_slot_stride = out_slot_stride,
+        .act_mode = @backingInt(act_mode),
+        .param0 = param0,
+        .param1 = param1,
+        .x_stride = x_stride,
+        .flags = flags,
+    };
+
+    if (rows == 1) {
+        e.setPipeline(p.prep_gu);
+        e.setBuffer(x.buf, x.off, 0);
+        e.setBuffer(layer.su_sv.buf, layer.su_sv.off, 1);
+        e.setBuffer(layer.metas.buf, layer.metas.off, 2);
+        e.setBuffer(picks.buf, picks.off, 3);
+        e.setBuffer(scratch.x_rot.buf, scratch.x_rot.off, 4);
+        e.setValue(params, 5);
+        e.dispatchGroups(.{ .width = layer.dims >> 7, .height = slots }, .{ .width = 32 });
+        e.barrier();
+
+        e.setPipeline(p.gu_nb1);
+        e.setBuffer(layer.words.buf, layer.words.off, 0);
+        e.setBuffer(layer.scales.buf, layer.scales.off, 1);
+        e.setBuffer(layer.metas.buf, layer.metas.off, 2);
+        e.setBuffer(layer.lut_fp16.buf, layer.lut_fp16.off, 3);
+        e.setBuffer(scratch.x_rot.buf, scratch.x_rot.off, 4);
+        e.setBuffer(picks.buf, picks.off, 5);
+        e.setBuffer(scratch.sums.buf, scratch.sums.off, 6);
+        e.setValue(params, 7);
+        e.dispatchGroups(.{ .width = 2 * (layer.inter >> 7), .height = slots }, .{ .width = 256 });
+        e.barrier();
+
+        e.setPipeline(p.finish_gu_rot);
+        e.setBuffer(layer.su_sv.buf, layer.su_sv.off, 0);
+        e.setBuffer(layer.metas.buf, layer.metas.off, 1);
+        e.setBuffer(picks.buf, picks.off, 2);
+        e.setBuffer(scratch.sums.buf, scratch.sums.off, 3);
+        e.setBuffer(act_scratch.buf, act_scratch.off, 4);
+        e.setBuffer(scratch.act_rot.buf, scratch.act_rot.off, 5);
+        e.setValue(params, 6);
+        e.dispatchGroups(.{ .width = layer.inter >> 7, .height = slots }, .{ .width = 32 });
+        e.barrier();
+
+        e.setPipeline(p.down_nb1);
+        e.setBuffer(layer.words.buf, layer.words.off, 0);
+        e.setBuffer(layer.scales.buf, layer.scales.off, 1);
+        e.setBuffer(layer.su_sv.buf, layer.su_sv.off, 2);
+        e.setBuffer(layer.metas.buf, layer.metas.off, 3);
+        e.setBuffer(layer.lut_fp16.buf, layer.lut_fp16.off, 4);
+        e.setBuffer(scratch.act_rot.buf, scratch.act_rot.off, 5);
+        e.setBuffer(picks.buf, picks.off, 6);
+        e.setBuffer(ey.buf, ey.off, 7);
+        e.setValue(params, 8);
+        e.dispatchGroups(.{ .width = layer.dims >> 7, .height = slots }, .{ .width = 256 });
+        return;
+    }
+
+    const use_nb16 = rows >= 32;
+    const grp_cap: u32 = if (use_nb16) 16 else 8;
+
+    e.setPipeline(p.group_picks);
+    e.setBuffer(picks.buf, picks.off, 0);
+    e.setBuffer(scratch.items.buf, scratch.items.off, 1);
+    e.setBuffer(scratch.members.buf, scratch.members.off, 2);
+    e.setBuffer(scratch.ind_args.buf, scratch.ind_args.off, 3);
+    e.setBuffer(ey.buf, ey.off, 4);
+    e.setValue(params, 5);
+    e.setValue(grp_cap, 6);
+    e.dispatchGroups(.{ .width = 1, .height = 1 }, .{ .width = 256 });
+
+    e.setPipeline(p.prep_gu);
+    e.setBuffer(x.buf, x.off, 0);
+    e.setBuffer(layer.su_sv.buf, layer.su_sv.off, 1);
+    e.setBuffer(layer.metas.buf, layer.metas.off, 2);
+    e.setBuffer(picks.buf, picks.off, 3);
+    e.setBuffer(scratch.x_rot.buf, scratch.x_rot.off, 4);
+    e.setValue(params, 5);
+    e.dispatchGroups(.{ .width = layer.dims >> 7, .height = slots }, .{ .width = 32 });
+    e.barrier();
+
+    e.setPipeline(if (use_nb16) p.gu_nb16 else p.gu_nb8);
+    e.setBuffer(layer.words.buf, layer.words.off, 0);
+    e.setBuffer(layer.scales.buf, layer.scales.off, 1);
+    e.setBuffer(layer.metas.buf, layer.metas.off, 2);
+    e.setBuffer(layer.lut_fp16.buf, layer.lut_fp16.off, 3);
+    e.setBuffer(scratch.x_rot.buf, scratch.x_rot.off, 4);
+    e.setBuffer(scratch.items.buf, scratch.items.off, 5);
+    e.setBuffer(scratch.members.buf, scratch.members.off, 6);
+    e.setBuffer(scratch.ind_args.buf, scratch.ind_args.off, 7);
+    e.setBuffer(scratch.sums.buf, scratch.sums.off, 8);
+    e.setValue(params, 9);
+    e.dispatchIndirect(scratch.ind_args.buf, scratch.ind_args.off, .{ .width = 256 });
+    e.barrier();
+
+    e.setPipeline(p.finish_gu_rot);
+    e.setBuffer(layer.su_sv.buf, layer.su_sv.off, 0);
+    e.setBuffer(layer.metas.buf, layer.metas.off, 1);
+    e.setBuffer(picks.buf, picks.off, 2);
+    e.setBuffer(scratch.sums.buf, scratch.sums.off, 3);
+    e.setBuffer(act_scratch.buf, act_scratch.off, 4);
+    e.setBuffer(scratch.act_rot.buf, scratch.act_rot.off, 5);
+    e.setValue(params, 6);
+    e.dispatchGroups(.{ .width = layer.inter >> 7, .height = slots }, .{ .width = 32 });
+    e.barrier();
+
+    e.setPipeline(if (use_nb16) p.down_nb16 else p.down_nb8);
+    e.setBuffer(layer.words.buf, layer.words.off, 0);
+    e.setBuffer(layer.scales.buf, layer.scales.off, 1);
+    e.setBuffer(layer.su_sv.buf, layer.su_sv.off, 2);
+    e.setBuffer(layer.metas.buf, layer.metas.off, 3);
+    e.setBuffer(layer.lut_fp16.buf, layer.lut_fp16.off, 4);
+    e.setBuffer(scratch.act_rot.buf, scratch.act_rot.off, 5);
+    e.setBuffer(scratch.items.buf, scratch.items.off, 6);
+    e.setBuffer(scratch.members.buf, scratch.members.off, 7);
+    e.setBuffer(scratch.ind_args.buf, scratch.ind_args.off, 8);
+    e.setBuffer(ey.buf, ey.off, 9);
+    e.setValue(params, 10);
+    e.dispatchIndirect(scratch.ind_args.buf, scratch.ind_args.off + 12, .{ .width = 256 });
 }
 
 /// Remaps global routed expert ids into `[0, count)` for EP-in-TP on Metal, marking non-owned slots `-1`.

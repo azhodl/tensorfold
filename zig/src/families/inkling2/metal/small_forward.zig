@@ -124,13 +124,53 @@ pub fn dense(m: *const Model, e: mtl.ComputeEncoder, weight: ck.Tensor, input: R
     }
 }
 
+fn dref(x_: Ref) dense_mma.Ref {
+    return .{ .buf = x_.buf, .off = x_.off };
+}
+
 fn project(m: *const Model, e: mtl.ComputeEncoder, weight: ck.Tensor, input: Ref, out: Ref, rows: usize) void {
+    const n: u32 = @intCast(weight.shape[weight.rank - 2]);
+    const call = dense_mma.Call{ .rows = @intCast(rows), .n = n, .k = @intCast(weight.shape[weight.rank - 1]), .ldy = n };
     if (m.pipes.dense_mma) |mma| {
-        const n: u32 = @intCast(weight.shape[weight.rank - 2]);
-        const call = dense_mma.Call{ .rows = @intCast(rows), .n = n, .k = @intCast(weight.shape[weight.rank - 1]), .ldy = n };
-        if (dense_mma.Mma.serves(call)) return mma.launch(e, .{ .buf = input.buf, .off = input.off }, .{ .buf = weight.buffer, .off = weight.offset }, .{ .buf = out.buf, .off = out.off }, call);
+        if (dense_mma.Mma.serves(call)) return mma.launch(e, dref(input), .{ .buf = weight.buffer, .off = weight.offset }, dref(out), call);
+    }
+    if (m.pipes.dense_tiled) |tiled| {
+        if (dense_mma.Tiled.serves(call)) return tiled.launch(e, dref(input), .{ .buf = weight.buffer, .off = weight.offset }, dref(out), call);
     }
     dense(m, e, weight, input, out, rows);
+}
+
+fn visitProjections(m: *const Model, e: mtl.ComputeEncoder, w: *const model_file.AttentionWeights, qnorm: Ref, knorm: Ref, vnorm: Ref, s: *state.Scratch, rows: usize) void {
+    const min_matrix: usize = if (m.pipes.dense_tiled != null)
+        dense_mma.tiled_min_rows
+    else if (m.pipes.dense_mma != null)
+        dense_mma.min_rows
+    else
+        33;
+    if (rows > 0 and rows < min_matrix and rows <= 32) {
+        const ws = [6]ck.Tensor{ w.wq, w.wk, w.wv, w.wr, w.sink, w.gate };
+        const outs = [6]Ref{ at(s.q_raw, 0), at(s.k_raw, 0), at(s.v_raw, 0), at(s.rel_raw, 0), at(s.sink, 0), at(s.gate, 0) };
+        var weights: [6]dense_mma.Ref = undefined;
+        var outputs: [6]dense_mma.Ref = undefined;
+        var va: dense_mma.VisitArgs = undefined;
+        for (ws, outs, 0..) |wt, ot, i| {
+            const n: u32 = @intCast(wt.shape[wt.rank - 2]);
+            const k: u32 = @intCast(wt.shape[wt.rank - 1]);
+            va.a[i] = .{ .rows = @intCast(rows), .n = n, .k = k, .ldy = n };
+            weights[i] = .{ .buf = wt.buffer, .off = wt.offset };
+            outputs[i] = dref(ot);
+        }
+        if (dense_mma.VisitDense.valid(va)) {
+            m.pipes.visit_dense.launch(e, .{ dref(qnorm), dref(knorm), dref(vnorm) }, weights, outputs, va);
+            return;
+        }
+    }
+    project(m, e, w.wq, qnorm, at(s.q_raw, 0), rows);
+    project(m, e, w.wk, knorm, at(s.k_raw, 0), rows);
+    project(m, e, w.wv, vnorm, at(s.v_raw, 0), rows);
+    project(m, e, w.wr, qnorm, at(s.rel_raw, 0), rows);
+    project(m, e, w.sink, qnorm, at(s.sink, 0), rows);
+    project(m, e, w.gate, qnorm, at(s.gate, 0), rows);
 }
 
 fn prepareAttentionInputs(m: *const Model, e: mtl.ComputeEncoder, s: *state.Scratch, layer_idx: u32, rows: usize) void {
@@ -174,7 +214,7 @@ fn convInputForAttention(m: *const Model, e: mtl.ComputeEncoder, s: *state.Scrat
     copyBf16(m, e, projected, cache.staged(v.cache_slot, if (key) 0 else 1, 3), rows * state.kv_width);
     switch (if (key) w.attn.k_conv else w.attn.v_conv) {
         .static => |weight| glue.convStatic(&m.pipes.glue, e, taps, r(weight), raw, @intCast(rows), state.kv_width),
-        .dynamic => |d| small_ops.convDynamic(&m.pipes.small, e, taps, at(normalized.buf, normalized.off + base * state.hidden * 2), r(d.static_w), r(d.projection), raw, @intCast(rows), state.kv_width),
+        .dynamic => |d| small_ops.convDynamicCoalesced(&m.pipes.small, e, taps, at(normalized.buf, normalized.off + base * state.hidden * 2), r(d.static_w), r(d.projection), raw, @intCast(rows), state.kv_width),
     }
 }
 
@@ -206,10 +246,20 @@ fn routedExperts(m: *const Model, e: mtl.ComputeEncoder, s: *state.Scratch, laye
     const lw = &m.weights.layers[layer_idx];
     if (lw.tfq5) |tfq5_layer| {
         const pipes = if (m.pipes.tfq5) |*p| p else return error.Tfq5NotLoaded;
-        try tfq5_metal.encodeMoe(
+        const moe_scratch: tfq5_metal.MoeScratch = .{
+            .x_rot = .{ .buf = s.tfq5_xrot },
+            .act_rot = .{ .buf = s.tfq5_actrot },
+            .sums = .{ .buf = s.tfq5_sums },
+            .items = .{ .buf = s.tfq5_items },
+            .members = .{ .buf = s.tfq5_members },
+            .ind_args = .{ .buf = s.tfq5_ind },
+            .max_slots = @intCast(s.rows * state.experts_per_token),
+        };
+        try tfq5_metal.encodeMoeFast(
             pipes,
             e,
             tfq5_layer,
+            moe_scratch,
             .{ .buf = s.mlp_normed },
             m.config.text.hidden,
             .{ .buf = s.route_ids },
@@ -272,12 +322,7 @@ fn visit(m: *const Model, e: mtl.ComputeEncoder, s: *state.Scratch, v: *const la
     prepareAttentionInputs(m, e, s, v.layer, rows);
     const knorm = if (lp.kind == .global) at(s.k_norm, 0) else at(s.q_norm, 0);
     const vnorm = if (lp.kind == .global) at(s.v_norm, 0) else at(s.q_norm, 0);
-    project(m, e, w.attn.wq, at(s.q_norm, 0), at(s.q_raw, 0), rows);
-    project(m, e, w.attn.wk, knorm, at(s.k_raw, 0), rows);
-    project(m, e, w.attn.wv, vnorm, at(s.v_raw, 0), rows);
-    project(m, e, w.attn.wr, at(s.q_norm, 0), at(s.rel_raw, 0), rows);
-    project(m, e, w.attn.sink, at(s.q_norm, 0), at(s.sink, 0), rows);
-    project(m, e, w.attn.gate, at(s.q_norm, 0), at(s.gate, 0), rows);
+    visitProjections(m, e, &w.attn, at(s.q_norm, 0), knorm, vnorm, s, rows);
     try attendSegments(m, e, s, v, segments);
     project(m, e, w.attn.wo, at(s.att, 0), at(s.attn_dense, 0), rows);
     var base: usize = 0;
@@ -288,7 +333,7 @@ fn visit(m: *const Model, e: mtl.ComputeEncoder, s: *state.Scratch, v: *const la
     small_ops.attentionPartial(&m.pipes.small, e, at(s.p, 0), at(s.attn_conv, 0), at(s.blocks, 0), at(s.partial, 0), rows, if (lp.boundary) lp.blocks_in + 1 else 0);
     small_ops.ar(&m.pipes.small, e, at(s.blocks, 0), at(s.partial, 0), r(m.weights.mlp_queries[v.layer]), at(s.mlp_ar, 0), lp.mlp_sources, 1, arBatch(rows));
     norm(m, e, at(s.mlp_ar, 0), w.mlp_norm, at(s.mlp_normed, 0), rows);
-    small_ops.router(&m.pipes.small, e, at(s.mlp_normed, 0), r(w.router_weight), r(w.router_bias), at(s.route_ids, 0), at(s.route_weights, 0), @intCast(rows));
+    small_ops.routerCoalesced(&m.pipes.small, e, at(s.mlp_normed, 0), r(w.router_weight), r(w.router_bias), at(s.route_scores, 0), at(s.route_ids, 0), at(s.route_weights, 0), @intCast(rows));
     try routedExperts(m, e, s, v.layer, rows);
     base = 0;
     for (segments) |seg| {
@@ -359,7 +404,7 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
     norm(m, e, at(s.mlp_ar, 0), m.weights.norm, at(s.mlp_normed, 0), final.work_rows);
     if (options.taps) |to| small_ops.captureTap(&m.pipes.small, e, at(s.mlp_normed, 0), to, final.capture_rows, state.feature_taps - 1);
     const logits = if (options.all) at(s.logits_all, 0) else at(segments[0].cache.logits, 0);
-    small_ops.logits(&m.pipes.small, e, at(s.mlp_normed, final.logits_row * state.hidden * 2), r(m.weights.unembed), logits, @intCast(final.logits_rows), m.config.text.unpadded_vocab);
+    small_ops.logitsCoalesced(&m.pipes.small, e, at(s.mlp_normed, final.logits_row * state.hidden * 2), r(m.weights.unembed), logits, @intCast(final.logits_rows), m.config.text.unpadded_vocab);
     commitFullHistories(m, e, segments);
     e.end();
     cb.commit();

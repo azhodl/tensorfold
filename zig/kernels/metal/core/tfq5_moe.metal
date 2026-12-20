@@ -290,3 +290,697 @@ kernel void tf_tfq5_moe_own_picks(
   const int id = picks_in[i];
   picks_out[i] = (id >= int(p.y) && id < int(p.y + p.z)) ? (id - int(p.y)) : -1;
 }
+
+struct TfTfq5GroupItem {
+  int eid;
+  uint first;
+  uint nb;
+  uint pad;
+};
+
+// Buckets (row, slot) picks by expert id into tiles of up to grp_cap tokens and writes indirect dispatch grids.
+[[max_total_threads_per_threadgroup(256)]]
+kernel void tf_tfq5_moe_group_picks(
+    const device int* picks [[buffer(0)]],
+    device TfTfq5GroupItem* items [[buffer(1)]],
+    device uint* members [[buffer(2)]],
+    device uint* ind_args [[buffer(3)]],
+    device uchar* ey [[buffer(4)]],
+    constant TfTfq5MoeParams& p [[buffer(5)]],
+    constant uint& grp_cap [[buffer(6)]],
+    uint tid [[thread_index_in_threadgroup]]) {
+  constexpr uint MAX_E = 512u;
+  threadgroup atomic_uint s_cnt[MAX_E];
+  threadgroup atomic_uint s_cur[MAX_E];
+  threadgroup uint s_off[MAX_E];
+  threadgroup uint s_igrp[MAX_E];
+
+  for (uint e = tid; e < MAX_E; e += 256u) atomic_store_explicit(&s_cnt[e], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint total_slots = p.rows * p.top_k;
+  const uint out_f32 = (p.flags >> 1) & 1u;
+  for (uint sf = tid; sf < total_slots; sf += 256u) {
+    const uint row = sf / p.top_k, s = sf - row * p.top_k;
+    const int eid = picks[ulong(row) * p.pick_stride + s];
+    if (eid >= 0 && uint(eid) < p.experts && uint(eid) < MAX_E) {
+      atomic_fetch_add_explicit(&s_cnt[uint(eid)], 1u, memory_order_relaxed);
+    } else {
+      const ulong base = (ulong(row) * p.out_slot_stride + s) * p.dims;
+      for (uint col = 0u; col < p.dims; col += 4u) tfq5m_store4(ey, base + col, float4(0.0f), out_f32);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (tid == 0u) {
+    uint m_off = 0u, i_off = 0u;
+    const uint ne = min(p.experts, MAX_E);
+    for (uint e = 0u; e < ne; ++e) {
+      const uint c = atomic_load_explicit(&s_cnt[e], memory_order_relaxed);
+      s_off[e] = m_off;
+      s_igrp[e] = i_off;
+      atomic_store_explicit(&s_cur[e], 0u, memory_order_relaxed);
+      m_off += c;
+      i_off += (c + grp_cap - 1u) / grp_cap;
+    }
+    const uint gu_y = max(i_off, 1u);
+    ind_args[0] = 2u * (p.inter >> 7);
+    ind_args[1] = gu_y;
+    ind_args[2] = 1u;
+    ind_args[3] = p.dims >> 7;
+    ind_args[4] = gu_y;
+    ind_args[5] = 1u;
+    ind_args[6] = i_off;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint sf = tid; sf < total_slots; sf += 256u) {
+    const uint row = sf / p.top_k, s = sf - row * p.top_k;
+    const int eid = picks[ulong(row) * p.pick_stride + s];
+    if (eid >= 0 && uint(eid) < p.experts && uint(eid) < MAX_E) {
+      const uint ue = uint(eid);
+      const uint pos = atomic_fetch_add_explicit(&s_cur[ue], 1u, memory_order_relaxed);
+      members[s_off[ue] + pos] = sf;
+    }
+  }
+  const uint ne = min(p.experts, MAX_E);
+  for (uint e = tid; e < ne; e += 256u) {
+    const uint c = atomic_load_explicit(&s_cnt[e], memory_order_relaxed);
+    if (c == 0u) continue;
+    const uint base_m = s_off[e], base_i = s_igrp[e];
+    const uint ng = (c + grp_cap - 1u) / grp_cap;
+    for (uint g = 0u; g < ng; ++g) {
+      items[base_i + g] = TfTfq5GroupItem{int(e), base_m + g * grp_cap, min(grp_cap, c - g * grp_cap), 0u};
+    }
+  }
+}
+
+// Pre-rotates input X per (slot, gate/up) once with su * FWHT-128 and quad-packs [2t, 2t+1, 2t+8, 2t+9].
+[[max_total_threads_per_threadgroup(32)]]
+kernel void tf_tfq5_moe_prep_gu(
+    const device uchar* X [[buffer(0)]],
+    const device half* su_sv [[buffer(1)]],
+    const device TfTfq5ExpertMeta* metas [[buffer(2)]],
+    const device int* picks [[buffer(3)]],
+    device float4* x_rot [[buffer(4)]],
+    constant TfTfq5MoeParams& p [[buffer(5)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint2 tg [[threadgroup_position_in_grid]]) {
+  const uint bc = tg.x, slot_flat = tg.y;
+  const uint row = slot_flat / p.top_k, s = slot_flat - row * p.top_k;
+  const int eid = picks[ulong(row) * p.pick_stride + s];
+  if (eid < 0 || uint(eid) >= p.experts) return;
+
+  const TfTfq5ExpertMeta em = metas[eid];
+  const uint nbc = p.dims >> 7;
+  const uint in_f32 = p.flags & 1u;
+  const bool g_has_su = (em.flags & 1u) != 0u, u_has_su = (em.flags & 4u) != 0u;
+  const bool same_su = (!g_has_su && !u_has_su) || (g_has_su && u_has_su && em.gate_su_off == em.up_su_off);
+
+  const uint col = bc * 128u + lane * 4u;
+  const float4 vx = tfq5m_load4(X, ulong(row) * p.x_stride + col, in_f32);
+  float4 vg = tfq5m_mul_su(vx, su_sv, em.gate_su_off, col, g_has_su);
+  tfq5m_fwht128_simd4(vg, lane);
+  const float4 partner = float4(simd_shuffle_xor(vg.x, ushort(2)), simd_shuffle_xor(vg.y, ushort(2)),
+                                simd_shuffle_xor(vg.z, ushort(2)), simd_shuffle_xor(vg.w, ushort(2)));
+  const uint tc8 = lane >> 2, sub = lane & 3u, t_out = (sub & 1u) * 2u + (sub >> 1);
+  const float4 qg = (sub < 2u) ? float4(vg.x, vg.y, partner.x, partner.y) : float4(partner.z, partner.w, vg.z, vg.w);
+
+  const ulong g_base = ((ulong(slot_flat) * 2ul + 0ul) * nbc + bc) * 32ul;
+  const ulong u_base = ((ulong(slot_flat) * 2ul + 1ul) * nbc + bc) * 32ul;
+  x_rot[g_base + tc8 * 4u + t_out] = qg;
+  if (same_su) {
+    x_rot[u_base + tc8 * 4u + t_out] = qg;
+  } else {
+    float4 vu = tfq5m_mul_su(vx, su_sv, em.up_su_off, col, u_has_su);
+    tfq5m_fwht128_simd4(vu, lane);
+    const float4 pu = float4(simd_shuffle_xor(vu.x, ushort(2)), simd_shuffle_xor(vu.y, ushort(2)),
+                             simd_shuffle_xor(vu.z, ushort(2)), simd_shuffle_xor(vu.w, ushort(2)));
+    const float4 qu = (sub < 2u) ? float4(vu.x, vu.y, pu.x, pu.y) : float4(pu.z, pu.w, vu.z, vu.w);
+    x_rot[u_base + tc8 * 4u + t_out] = qu;
+  }
+}
+
+// Fuses gate/up inv-FWHT-128 + sv + SwiGLU activation + BF16 rounding with down_su * FWHT-128 pre-rotation.
+[[max_total_threads_per_threadgroup(32)]]
+kernel void tf_tfq5_moe_finish_gu_rot(
+    const device half* su_sv [[buffer(0)]], const device TfTfq5ExpertMeta* metas [[buffer(1)]],
+    const device int* picks [[buffer(2)]], const device float* sums [[buffer(3)]],
+    device uchar* act_out [[buffer(4)]], device float4* act_rot [[buffer(5)]],
+    constant TfTfq5MoeParams& p [[buffer(6)]],
+    uint lane [[thread_index_in_simdgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
+  const uint br = tg.x, slot_flat = tg.y;
+  const uint row = slot_flat / p.top_k, s = slot_flat - row * p.top_k;
+  const int eid = picks[ulong(row) * p.pick_stride + s];
+  if (eid < 0 || uint(eid) >= p.experts) return;
+
+  const TfTfq5ExpertMeta em = metas[eid];
+  const uint col = br * 128u + lane * 4u;
+  const uint act_f32 = (p.flags >> 2) & 1u;
+  float4 vg = *reinterpret_cast<const device float4*>(sums + (ulong(slot_flat) * 2ul + 0ul) * p.inter + col);
+  float4 vu = *reinterpret_cast<const device float4*>(sums + (ulong(slot_flat) * 2ul + 1ul) * p.inter + col);
+  tfq5m_fwht128_simd4(vg, lane);
+  tfq5m_fwht128_simd4(vu, lane);
+  vg = tfq5m_mul_su(vg, su_sv, em.gate_sv_off, col, (em.flags & 2u) != 0u);
+  vu = tfq5m_mul_su(vu, su_sv, em.up_sv_off, col, (em.flags & 8u) != 0u);
+  float4 va = float4(
+      tfq5m_activate(vg.x, vu.x, p.act_mode, p.param0, p.param1),
+      tfq5m_activate(vg.y, vu.y, p.act_mode, p.param0, p.param1),
+      tfq5m_activate(vg.z, vu.z, p.act_mode, p.param0, p.param1),
+      tfq5m_activate(vg.w, vu.w, p.act_mode, p.param0, p.param1));
+  if (!act_f32) va = float4(float(bfloat(va.x)), float(bfloat(va.y)), float(bfloat(va.z)), float(bfloat(va.w)));
+  if ((p.flags & 8u) != 0u) tfq5m_store4(act_out, ulong(slot_flat) * p.inter + col, va, act_f32);
+
+  float4 vd = tfq5m_mul_su(va, su_sv, em.down_su_off, col, (em.flags & 16u) != 0u);
+  tfq5m_fwht128_simd4(vd, lane);
+  const float4 pd = float4(simd_shuffle_xor(vd.x, ushort(2)), simd_shuffle_xor(vd.y, ushort(2)),
+                           simd_shuffle_xor(vd.z, ushort(2)), simd_shuffle_xor(vd.w, ushort(2)));
+  const uint tc8 = lane >> 2, sub = lane & 3u, t_out = (sub & 1u) * 2u + (sub >> 1);
+  const float4 qd = (sub < 2u) ? float4(vd.x, vd.y, pd.x, pd.y) : float4(pd.z, pd.w, vd.z, vd.w);
+  const uint nbc = p.inter >> 7;
+  act_rot[(ulong(slot_flat) * nbc + br) * 32ul + tc8 * 4u + t_out] = qd;
+}
+
+template <uint RATE_X2>
+inline uint3 tfq5f_load_words(const device uint* tw, uint lane) {
+  constexpr uint k_even = RATE_X2 >> 1;
+  const uint widx = (16u + 4u * lane * RATE_X2 + k_even) >> 5;
+  return uint3(tfq5m_vw<RATE_X2>(tw, widx), tfq5m_vw<RATE_X2>(tw, widx + 1u), tfq5m_vw<RATE_X2>(tw, widx + 2u));
+}
+
+template <uint RATE_X2>
+inline void tfq5f_unpack_lut(uint3 t, uint lane, const threadgroup half* lut, thread half (&w)[8]) {
+  constexpr uint k_even = RATE_X2 >> 1;
+  constexpr uint k_odd = (RATE_X2 + 1u) >> 1;
+  const uint off = (16u + 4u * lane * RATE_X2 + k_even) & 31u;
+  const ulong hi = (ulong(t.x) << 32) | ulong(t.y);
+  const ulong bits = off ? ((hi << off) | (ulong(t.z) >> (32u - off))) : hi;
+  TF5_UNROLL
+  for (uint pair = 0u; pair < 4u; ++pair) {
+    const uint s_e = uint((bits >> (48u - pair * RATE_X2)) & 0xFFFFul);
+    const uint s_o = uint((bits >> (48u - pair * RATE_X2 - k_odd)) & 0xFFFFul);
+    w[2u * pair] = lut[(s_e * 0x61C88647u) >> 21];
+    w[2u * pair + 1u] = lut[(s_o * 0x61C88647u) >> 21];
+  }
+}
+
+template <uint RATE_X2>
+inline void tfq5f_nb1_loop(
+    const device uint* row_w, const device half* row_sc, uint nbc,
+    const device float4* xp0, const threadgroup half* s_lut, uint sg, uint lane,
+    thread float& acc_lo, thread float& acc_hi) {
+  constexpr uint tw = 4u * RATE_X2, bw = 64u * tw;
+  const uint t = lane & 3u;
+  for (uint bc = 0u; bc < nbc; ++bc) {
+    const device uint* blk_w = row_w + ulong(bc) * bw;
+    const float fsc = float(row_sc[bc]);
+    float blo = 0.0f, bhi = 0.0f;
+    uint3 next_w = tfq5f_load_words<RATE_X2>(blk_w + sg * tw, lane);
+    TF5_UNROLL
+    for (uint tc8 = 0u; tc8 < 8u; ++tc8) {
+      const uint3 cur_w = next_w;
+      if (tc8 < 7u) next_w = tfq5f_load_words<RATE_X2>(blk_w + (8u * (tc8 + 1u) + sg) * tw, lane);
+      half w[8];
+      tfq5f_unpack_lut<RATE_X2>(cur_w, lane, s_lut, w);
+      const float4 xv = xp0[bc * 32u + tc8 * 4u + t];
+      blo = fma(float(w[3]), xv.w, fma(float(w[2]), xv.z, fma(float(w[1]), xv.y, fma(float(w[0]), xv.x, blo))));
+      bhi = fma(float(w[7]), xv.w, fma(float(w[6]), xv.z, fma(float(w[5]), xv.y, fma(float(w[4]), xv.x, bhi))));
+    }
+    acc_lo = fma(blo, fsc, acc_lo);
+    acc_hi = fma(bhi, fsc, acc_hi);
+  }
+}
+
+// High-occupancy barrier-free single-row decode gate/up projection with threadgroup-staged LUT.
+[[max_total_threads_per_threadgroup(256)]]
+kernel void tf_tfq5_moe_gu_nb1(
+    const device uint* words [[buffer(0)]], const device half* scales [[buffer(1)]],
+    const device TfTfq5ExpertMeta* metas [[buffer(2)]], const device half* lut_f16 [[buffer(3)]],
+    const device float4* x_rot [[buffer(4)]], const device int* picks [[buffer(5)]],
+    device float* sums [[buffer(6)]], constant TfTfq5MoeParams& p [[buffer(7)]],
+    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
+  const uint br = tg.x >> 1, up = tg.x & 1u, slot_flat = tg.y;
+  const uint row = slot_flat / p.top_k, s = slot_flat - row * p.top_k;
+  const int eid = picks[ulong(row) * p.pick_stride + s];
+  if (eid < 0 || uint(eid) >= p.experts) return;
+
+  threadgroup half s_lut[2048];
+  threadgroup float s_out[128];
+  reinterpret_cast<threadgroup uint4*>(s_lut)[tid] = reinterpret_cast<const device uint4*>(lut_f16)[tid];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const TfTfq5ExpertMeta em = metas[eid];
+  const uint nbc = p.dims >> 7;
+  const uint rate = up ? em.up_rate_x2 : em.gate_rate_x2;
+  const device uint* row_w = words + (up ? em.up_word_off : em.gate_word_off) + ulong(br) * nbc * (256ul * rate);
+  const device half* row_sc = scales + (up ? em.up_sc_off : em.gate_sc_off) + ulong(br) * nbc;
+  const device float4* xp0 = x_rot + (ulong(slot_flat) * 2ul + up) * nbc * 32ul;
+
+  float acc_lo = 0.0f, acc_hi = 0.0f;
+  switch (rate) {
+    case 3u:  tfq5f_nb1_loop<3>(row_w, row_sc, nbc, xp0, s_lut, sg, lane, acc_lo, acc_hi); break;
+    case 4u:  tfq5f_nb1_loop<4>(row_w, row_sc, nbc, xp0, s_lut, sg, lane, acc_lo, acc_hi); break;
+    case 5u:  tfq5f_nb1_loop<5>(row_w, row_sc, nbc, xp0, s_lut, sg, lane, acc_lo, acc_hi); break;
+    case 6u:  tfq5f_nb1_loop<6>(row_w, row_sc, nbc, xp0, s_lut, sg, lane, acc_lo, acc_hi); break;
+    case 7u:  tfq5f_nb1_loop<7>(row_w, row_sc, nbc, xp0, s_lut, sg, lane, acc_lo, acc_hi); break;
+    case 8u:  tfq5f_nb1_loop<8>(row_w, row_sc, nbc, xp0, s_lut, sg, lane, acc_lo, acc_hi); break;
+    case 9u:  tfq5f_nb1_loop<9>(row_w, row_sc, nbc, xp0, s_lut, sg, lane, acc_lo, acc_hi); break;
+    case 10u: tfq5f_nb1_loop<10>(row_w, row_sc, nbc, xp0, s_lut, sg, lane, acc_lo, acc_hi); break;
+    default: break;
+  }
+  acc_lo += simd_shuffle_xor(acc_lo, ushort(1));
+  acc_lo += simd_shuffle_xor(acc_lo, ushort(2));
+  acc_hi += simd_shuffle_xor(acc_hi, ushort(1));
+  acc_hi += simd_shuffle_xor(acc_hi, ushort(2));
+  const uint g = lane >> 2, t = lane & 3u;
+  if (t == 0u) {
+    s_out[sg * 16u + g] = acc_lo;
+    s_out[sg * 16u + g + 8u] = acc_hi;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u) {
+    const uint c = lane * 4u;
+    *reinterpret_cast<device float4*>(sums + (ulong(slot_flat) * 2ul + up) * p.inter + br * 128u + c) =
+        *reinterpret_cast<const threadgroup float4*>(s_out + c);
+  }
+}
+
+// High-occupancy barrier-free single-row decode down projection + inv-FWHT-128 + sv.
+[[max_total_threads_per_threadgroup(256)]]
+kernel void tf_tfq5_moe_down_nb1(
+    const device uint* words [[buffer(0)]], const device half* scales [[buffer(1)]],
+    const device half* su_sv [[buffer(2)]], const device TfTfq5ExpertMeta* metas [[buffer(3)]],
+    const device half* lut_f16 [[buffer(4)]], const device float4* act_rot [[buffer(5)]],
+    const device int* picks [[buffer(6)]], device uchar* ey [[buffer(7)]],
+    constant TfTfq5MoeParams& p [[buffer(8)]],
+    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
+  const uint br = tg.x, slot_flat = tg.y;
+  const uint row = slot_flat / p.top_k, s = slot_flat - row * p.top_k;
+  const int eid = picks[ulong(row) * p.pick_stride + s];
+  if (eid < 0 || uint(eid) >= p.experts) {
+    if (sg == 0u) {
+      const uint col = br * 128u + lane * 4u;
+      tfq5m_store4(ey, (ulong(row) * p.out_slot_stride + s) * p.dims + col, float4(0.0f), (p.flags >> 1) & 1u);
+    }
+    return;
+  }
+
+  threadgroup half s_lut[2048];
+  threadgroup float s_out[128];
+  reinterpret_cast<threadgroup uint4*>(s_lut)[tid] = reinterpret_cast<const device uint4*>(lut_f16)[tid];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const TfTfq5ExpertMeta em = metas[eid];
+  const uint nbc = p.inter >> 7, rate = em.down_rate_x2;
+  const device uint* row_w = words + em.down_word_off + ulong(br) * nbc * (256ul * rate);
+  const device half* row_sc = scales + em.down_sc_off + ulong(br) * nbc;
+  const device float4* xp0 = act_rot + ulong(slot_flat) * nbc * 32ul;
+
+  float acc_lo = 0.0f, acc_hi = 0.0f;
+  switch (rate) {
+    case 3u:  tfq5f_nb1_loop<3>(row_w, row_sc, nbc, xp0, s_lut, sg, lane, acc_lo, acc_hi); break;
+    case 4u:  tfq5f_nb1_loop<4>(row_w, row_sc, nbc, xp0, s_lut, sg, lane, acc_lo, acc_hi); break;
+    case 5u:  tfq5f_nb1_loop<5>(row_w, row_sc, nbc, xp0, s_lut, sg, lane, acc_lo, acc_hi); break;
+    case 6u:  tfq5f_nb1_loop<6>(row_w, row_sc, nbc, xp0, s_lut, sg, lane, acc_lo, acc_hi); break;
+    case 7u:  tfq5f_nb1_loop<7>(row_w, row_sc, nbc, xp0, s_lut, sg, lane, acc_lo, acc_hi); break;
+    case 8u:  tfq5f_nb1_loop<8>(row_w, row_sc, nbc, xp0, s_lut, sg, lane, acc_lo, acc_hi); break;
+    case 9u:  tfq5f_nb1_loop<9>(row_w, row_sc, nbc, xp0, s_lut, sg, lane, acc_lo, acc_hi); break;
+    case 10u: tfq5f_nb1_loop<10>(row_w, row_sc, nbc, xp0, s_lut, sg, lane, acc_lo, acc_hi); break;
+    default: break;
+  }
+  acc_lo += simd_shuffle_xor(acc_lo, ushort(1));
+  acc_lo += simd_shuffle_xor(acc_lo, ushort(2));
+  acc_hi += simd_shuffle_xor(acc_hi, ushort(1));
+  acc_hi += simd_shuffle_xor(acc_hi, ushort(2));
+  const uint g = lane >> 2, t = lane & 3u;
+  if (t == 0u) {
+    s_out[sg * 16u + g] = acc_lo;
+    s_out[sg * 16u + g + 8u] = acc_hi;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u) {
+    float4 vy = *reinterpret_cast<const threadgroup float4*>(s_out + lane * 4u);
+    tfq5m_fwht128_simd4(vy, lane);
+    const uint col = br * 128u + lane * 4u;
+    vy = tfq5m_mul_su(vy, su_sv, em.down_sv_off, col, (em.flags & 32u) != 0u);
+    tfq5m_store4(ey, (ulong(row) * p.out_slot_stride + s) * p.dims + col, vy, (p.flags >> 1) & 1u);
+  }
+}
+
+template <uint RATE_X2, uint NB_MAX>
+inline void tfq5f_nb_unrolled(
+    const device uint* row_w, const device half* row_sc, uint nbc,
+    const device float4* x_rot, uint proj_stride_bc, const threadgroup uint* s_slot, uint nb,
+    const threadgroup half* s_lut, threadgroup float4* s_x, uint sg, uint lane,
+    thread float* out_lo, thread float* out_hi) {
+  constexpr uint tw = 4u * RATE_X2, bw = 64u * tw;
+  const uint t = lane & 3u;
+  float acc_lo[NB_MAX], acc_hi[NB_MAX];
+  TF5_UNROLL
+  for (uint r = 0u; r < NB_MAX; ++r) {
+    acc_lo[r] = 0.0f;
+    acc_hi[r] = 0.0f;
+  }
+
+  for (uint bc = 0u; bc < nbc; ++bc) {
+    for (uint r = sg; r < NB_MAX; r += 8u) {
+      s_x[r * 32u + lane] = (r < nb) ? x_rot[ulong(s_slot[r]) * proj_stride_bc + bc * 32u + lane] : float4(0.0f);
+    }
+    const device uint* blk_w = row_w + ulong(bc) * bw;
+    const float fsc = float(row_sc[bc]);
+    uint3 cur_w = tfq5f_load_words<RATE_X2>(blk_w + sg * tw, lane);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float blo[NB_MAX], bhi[NB_MAX];
+    TF5_UNROLL
+    for (uint r = 0u; r < NB_MAX; ++r) {
+      blo[r] = 0.0f;
+      bhi[r] = 0.0f;
+    }
+
+    for (uint tc8 = 0u; tc8 < 8u; ++tc8) {
+      const uint3 next_w = (tc8 < 7u) ? tfq5f_load_words<RATE_X2>(blk_w + (8u * (tc8 + 1u) + sg) * tw, lane) : uint3(0u);
+      half w[8];
+      tfq5f_unpack_lut<RATE_X2>(cur_w, lane, s_lut, w);
+      cur_w = next_w;
+      const float w0 = float(w[0]), w1 = float(w[1]), w2 = float(w[2]), w3 = float(w[3]);
+      const float w4 = float(w[4]), w5 = float(w[5]), w6 = float(w[6]), w7 = float(w[7]);
+      const uint x_col = tc8 * 4u + t;
+      TF5_UNROLL
+      for (uint r = 0u; r < NB_MAX; ++r) {
+        const float4 xv = s_x[r * 32u + x_col];
+        blo[r] = fma(w3, xv.w, fma(w2, xv.z, fma(w1, xv.y, fma(w0, xv.x, blo[r]))));
+        bhi[r] = fma(w7, xv.w, fma(w6, xv.z, fma(w5, xv.y, fma(w4, xv.x, bhi[r]))));
+      }
+    }
+    TF5_UNROLL
+    for (uint r = 0u; r < NB_MAX; ++r) {
+      acc_lo[r] = fma(blo[r], fsc, acc_lo[r]);
+      acc_hi[r] = fma(bhi[r], fsc, acc_hi[r]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  TF5_UNROLL
+  for (uint r = 0u; r < NB_MAX; ++r) {
+    acc_lo[r] += simd_shuffle_xor(acc_lo[r], ushort(1));
+    acc_lo[r] += simd_shuffle_xor(acc_lo[r], ushort(2));
+    acc_hi[r] += simd_shuffle_xor(acc_hi[r], ushort(1));
+    acc_hi[r] += simd_shuffle_xor(acc_hi[r], ushort(2));
+    out_lo[r] = acc_lo[r];
+    out_hi[r] = acc_hi[r];
+  }
+}
+
+template <uint RATE_X2>
+inline void tfq5f_nb8_adapt(
+    const device uint* row_w, const device half* row_sc, uint nbc,
+    const device float4* x_rot, uint proj_stride_bc, const threadgroup uint* s_slot, uint nb,
+    const threadgroup half* s_lut, threadgroup float4* s_x, uint sg, uint lane,
+    thread float (&out_lo)[8], thread float (&out_hi)[8]) {
+  if (nb <= 2u) {
+    tfq5f_nb_unrolled<RATE_X2, 2>(row_w, row_sc, nbc, x_rot, proj_stride_bc, s_slot, nb, s_lut, s_x, sg, lane, out_lo, out_hi);
+  } else if (nb <= 4u) {
+    tfq5f_nb_unrolled<RATE_X2, 4>(row_w, row_sc, nbc, x_rot, proj_stride_bc, s_slot, nb, s_lut, s_x, sg, lane, out_lo, out_hi);
+  } else {
+    tfq5f_nb_unrolled<RATE_X2, 8>(row_w, row_sc, nbc, x_rot, proj_stride_bc, s_slot, nb, s_lut, s_x, sg, lane, out_lo, out_hi);
+  }
+}
+
+template <uint RATE_X2>
+inline void tfq5f_nb16_adapt(
+    const device uint* row_w, const device half* row_sc, uint nbc,
+    const device float4* x_rot, uint proj_stride_bc, const threadgroup uint* s_slot, uint nb,
+    const threadgroup half* s_lut, threadgroup float4* s_x, uint sg, uint lane,
+    thread float (&out_lo)[16], thread float (&out_hi)[16]) {
+  if (nb <= 4u) {
+    tfq5f_nb_unrolled<RATE_X2, 4>(row_w, row_sc, nbc, x_rot, proj_stride_bc, s_slot, nb, s_lut, s_x, sg, lane, out_lo, out_hi);
+  } else if (nb <= 8u) {
+    tfq5f_nb_unrolled<RATE_X2, 8>(row_w, row_sc, nbc, x_rot, proj_stride_bc, s_slot, nb, s_lut, s_x, sg, lane, out_lo, out_hi);
+  } else {
+    tfq5f_nb_unrolled<RATE_X2, 16>(row_w, row_sc, nbc, x_rot, proj_stride_bc, s_slot, nb, s_lut, s_x, sg, lane, out_lo, out_hi);
+  }
+}
+
+// Expert-grouped NB<=8 exact FP32 gate/up projection for speculative verify and small batches.
+[[max_total_threads_per_threadgroup(256)]]
+kernel void tf_tfq5_moe_gu_nb8(
+    const device uint* words [[buffer(0)]], const device half* scales [[buffer(1)]],
+    const device TfTfq5ExpertMeta* metas [[buffer(2)]], const device half* lut_f16 [[buffer(3)]],
+    const device float4* x_rot [[buffer(4)]], const device TfTfq5GroupItem* items [[buffer(5)]],
+    const device uint* members [[buffer(6)]], const device uint* ind_args [[buffer(7)]],
+    device float* sums [[buffer(8)]], constant TfTfq5MoeParams& p [[buffer(9)]],
+    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
+  const uint it = tg.y;
+  if (it >= ind_args[6]) return;
+  const TfTfq5GroupItem item = items[it];
+  if (item.eid < 0 || item.nb == 0u) return;
+
+  threadgroup half s_lut[2048];
+  threadgroup float4 s_x[8 * 32];
+  threadgroup uint s_slot[8];
+  reinterpret_cast<threadgroup uint4*>(s_lut)[tid] = reinterpret_cast<const device uint4*>(lut_f16)[tid];
+  if (tid < item.nb) s_slot[tid] = members[item.first + tid];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint br = tg.x >> 1, up = tg.x & 1u;
+  const TfTfq5ExpertMeta em = metas[item.eid];
+  const uint nbc = p.dims >> 7, rate = up ? em.up_rate_x2 : em.gate_rate_x2;
+  const device uint* row_w = words + (up ? em.up_word_off : em.gate_word_off) + ulong(br) * nbc * (256ul * rate);
+  const device half* row_sc = scales + (up ? em.up_sc_off : em.gate_sc_off) + ulong(br) * nbc;
+  const device float4* x_rot_proj = x_rot + ulong(up) * nbc * 32ul;
+  const uint proj_stride_bc = 2u * nbc * 32u;
+
+  float acc_lo[8] = {}, acc_hi[8] = {};
+  switch (rate) {
+    case 3u:  tfq5f_nb8_adapt<3>(row_w, row_sc, nbc, x_rot_proj, proj_stride_bc, s_slot, item.nb, s_lut, s_x, sg, lane, acc_lo, acc_hi); break;
+    case 4u:  tfq5f_nb8_adapt<4>(row_w, row_sc, nbc, x_rot_proj, proj_stride_bc, s_slot, item.nb, s_lut, s_x, sg, lane, acc_lo, acc_hi); break;
+    case 5u:  tfq5f_nb8_adapt<5>(row_w, row_sc, nbc, x_rot_proj, proj_stride_bc, s_slot, item.nb, s_lut, s_x, sg, lane, acc_lo, acc_hi); break;
+    case 6u:  tfq5f_nb8_adapt<6>(row_w, row_sc, nbc, x_rot_proj, proj_stride_bc, s_slot, item.nb, s_lut, s_x, sg, lane, acc_lo, acc_hi); break;
+    case 7u:  tfq5f_nb8_adapt<7>(row_w, row_sc, nbc, x_rot_proj, proj_stride_bc, s_slot, item.nb, s_lut, s_x, sg, lane, acc_lo, acc_hi); break;
+    case 8u:  tfq5f_nb8_adapt<8>(row_w, row_sc, nbc, x_rot_proj, proj_stride_bc, s_slot, item.nb, s_lut, s_x, sg, lane, acc_lo, acc_hi); break;
+    case 9u:  tfq5f_nb8_adapt<9>(row_w, row_sc, nbc, x_rot_proj, proj_stride_bc, s_slot, item.nb, s_lut, s_x, sg, lane, acc_lo, acc_hi); break;
+    case 10u: tfq5f_nb8_adapt<10>(row_w, row_sc, nbc, x_rot_proj, proj_stride_bc, s_slot, item.nb, s_lut, s_x, sg, lane, acc_lo, acc_hi); break;
+    default: break;
+  }
+
+  threadgroup float* s_out = reinterpret_cast<threadgroup float*>(s_x);
+  const uint g = lane >> 2, t = lane & 3u;
+  if (t == 0u) {
+    TF5_UNROLL
+    for (uint r = 0u; r < 8u; ++r) {
+      if (r < item.nb) {
+        s_out[r * 128u + sg * 16u + g] = acc_lo[r];
+        s_out[r * 128u + sg * 16u + g + 8u] = acc_hi[r];
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg < item.nb) {
+    const uint c = lane * 4u;
+    *reinterpret_cast<device float4*>(sums + (ulong(s_slot[sg]) * 2ul + up) * p.inter + br * 128u + c) =
+        *reinterpret_cast<const threadgroup float4*>(s_out + sg * 128u + c);
+  }
+}
+
+// Expert-grouped NB<=8 exact FP32 down projection + inv-FWHT-128 + sv.
+[[max_total_threads_per_threadgroup(256)]]
+kernel void tf_tfq5_moe_down_nb8(
+    const device uint* words [[buffer(0)]], const device half* scales [[buffer(1)]],
+    const device half* su_sv [[buffer(2)]], const device TfTfq5ExpertMeta* metas [[buffer(3)]],
+    const device half* lut_f16 [[buffer(4)]], const device float4* act_rot [[buffer(5)]],
+    const device TfTfq5GroupItem* items [[buffer(6)]], const device uint* members [[buffer(7)]],
+    const device uint* ind_args [[buffer(8)]], device uchar* ey [[buffer(9)]],
+    constant TfTfq5MoeParams& p [[buffer(10)]],
+    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
+  const uint it = tg.y;
+  if (it >= ind_args[6]) return;
+  const TfTfq5GroupItem item = items[it];
+  if (item.eid < 0 || item.nb == 0u) return;
+
+  threadgroup half s_lut[2048];
+  threadgroup float4 s_x[8 * 32];
+  threadgroup uint s_slot[8], s_out_idx[8];
+  reinterpret_cast<threadgroup uint4*>(s_lut)[tid] = reinterpret_cast<const device uint4*>(lut_f16)[tid];
+  if (tid < item.nb) {
+    const uint sf = members[item.first + tid];
+    const uint row = sf / p.top_k, s = sf - row * p.top_k;
+    s_slot[tid] = sf;
+    s_out_idx[tid] = row * p.out_slot_stride + s;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint br = tg.x;
+  const TfTfq5ExpertMeta em = metas[item.eid];
+  const uint nbc = p.inter >> 7, rate = em.down_rate_x2;
+  const device uint* row_w = words + em.down_word_off + ulong(br) * nbc * (256ul * rate);
+  const device half* row_sc = scales + em.down_sc_off + ulong(br) * nbc;
+  const uint proj_stride_bc = nbc * 32u;
+
+  float acc_lo[8] = {}, acc_hi[8] = {};
+  switch (rate) {
+    case 3u:  tfq5f_nb8_adapt<3>(row_w, row_sc, nbc, act_rot, proj_stride_bc, s_slot, item.nb, s_lut, s_x, sg, lane, acc_lo, acc_hi); break;
+    case 4u:  tfq5f_nb8_adapt<4>(row_w, row_sc, nbc, act_rot, proj_stride_bc, s_slot, item.nb, s_lut, s_x, sg, lane, acc_lo, acc_hi); break;
+    case 5u:  tfq5f_nb8_adapt<5>(row_w, row_sc, nbc, act_rot, proj_stride_bc, s_slot, item.nb, s_lut, s_x, sg, lane, acc_lo, acc_hi); break;
+    case 6u:  tfq5f_nb8_adapt<6>(row_w, row_sc, nbc, act_rot, proj_stride_bc, s_slot, item.nb, s_lut, s_x, sg, lane, acc_lo, acc_hi); break;
+    case 7u:  tfq5f_nb8_adapt<7>(row_w, row_sc, nbc, act_rot, proj_stride_bc, s_slot, item.nb, s_lut, s_x, sg, lane, acc_lo, acc_hi); break;
+    case 8u:  tfq5f_nb8_adapt<8>(row_w, row_sc, nbc, act_rot, proj_stride_bc, s_slot, item.nb, s_lut, s_x, sg, lane, acc_lo, acc_hi); break;
+    case 9u:  tfq5f_nb8_adapt<9>(row_w, row_sc, nbc, act_rot, proj_stride_bc, s_slot, item.nb, s_lut, s_x, sg, lane, acc_lo, acc_hi); break;
+    case 10u: tfq5f_nb8_adapt<10>(row_w, row_sc, nbc, act_rot, proj_stride_bc, s_slot, item.nb, s_lut, s_x, sg, lane, acc_lo, acc_hi); break;
+    default: break;
+  }
+
+  threadgroup float* s_out = reinterpret_cast<threadgroup float*>(s_x);
+  const uint g = lane >> 2, t = lane & 3u;
+  if (t == 0u) {
+    TF5_UNROLL
+    for (uint r = 0u; r < 8u; ++r) {
+      if (r < item.nb) {
+        s_out[r * 128u + sg * 16u + g] = acc_lo[r];
+        s_out[r * 128u + sg * 16u + g + 8u] = acc_hi[r];
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg < item.nb) {
+    float4 vy = *reinterpret_cast<const threadgroup float4*>(s_out + sg * 128u + lane * 4u);
+    tfq5m_fwht128_simd4(vy, lane);
+    const uint col = br * 128u + lane * 4u;
+    vy = tfq5m_mul_su(vy, su_sv, em.down_sv_off, col, (em.flags & 32u) != 0u);
+    tfq5m_store4(ey, ulong(s_out_idx[sg]) * p.dims + col, vy, (p.flags >> 1) & 1u);
+  }
+}
+
+// Expert-grouped NB<=16 exact FP32 gate/up projection for prompt prefill chunks.
+[[max_total_threads_per_threadgroup(256)]]
+kernel void tf_tfq5_moe_gu_nb16(
+    const device uint* words [[buffer(0)]], const device half* scales [[buffer(1)]],
+    const device TfTfq5ExpertMeta* metas [[buffer(2)]], const device half* lut_f16 [[buffer(3)]],
+    const device float4* x_rot [[buffer(4)]], const device TfTfq5GroupItem* items [[buffer(5)]],
+    const device uint* members [[buffer(6)]], const device uint* ind_args [[buffer(7)]],
+    device float* sums [[buffer(8)]], constant TfTfq5MoeParams& p [[buffer(9)]],
+    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
+  const uint it = tg.y;
+  if (it >= ind_args[6]) return;
+  const TfTfq5GroupItem item = items[it];
+  if (item.eid < 0 || item.nb == 0u) return;
+
+  threadgroup half s_lut[2048];
+  threadgroup float4 s_x[16 * 32];
+  threadgroup uint s_slot[16];
+  reinterpret_cast<threadgroup uint4*>(s_lut)[tid] = reinterpret_cast<const device uint4*>(lut_f16)[tid];
+  if (tid < item.nb) s_slot[tid] = members[item.first + tid];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint br = tg.x >> 1, up = tg.x & 1u;
+  const TfTfq5ExpertMeta em = metas[item.eid];
+  const uint nbc = p.dims >> 7, rate = up ? em.up_rate_x2 : em.gate_rate_x2;
+  const device uint* row_w = words + (up ? em.up_word_off : em.gate_word_off) + ulong(br) * nbc * (256ul * rate);
+  const device half* row_sc = scales + (up ? em.up_sc_off : em.gate_sc_off) + ulong(br) * nbc;
+  const device float4* x_rot_proj = x_rot + ulong(up) * nbc * 32ul;
+  const uint proj_stride_bc = 2u * nbc * 32u;
+
+  float acc_lo[16] = {}, acc_hi[16] = {};
+  switch (rate) {
+    case 3u:  tfq5f_nb16_adapt<3>(row_w, row_sc, nbc, x_rot_proj, proj_stride_bc, s_slot, item.nb, s_lut, s_x, sg, lane, acc_lo, acc_hi); break;
+    case 4u:  tfq5f_nb16_adapt<4>(row_w, row_sc, nbc, x_rot_proj, proj_stride_bc, s_slot, item.nb, s_lut, s_x, sg, lane, acc_lo, acc_hi); break;
+    case 5u:  tfq5f_nb16_adapt<5>(row_w, row_sc, nbc, x_rot_proj, proj_stride_bc, s_slot, item.nb, s_lut, s_x, sg, lane, acc_lo, acc_hi); break;
+    case 6u:  tfq5f_nb16_adapt<6>(row_w, row_sc, nbc, x_rot_proj, proj_stride_bc, s_slot, item.nb, s_lut, s_x, sg, lane, acc_lo, acc_hi); break;
+    case 7u:  tfq5f_nb16_adapt<7>(row_w, row_sc, nbc, x_rot_proj, proj_stride_bc, s_slot, item.nb, s_lut, s_x, sg, lane, acc_lo, acc_hi); break;
+    case 8u:  tfq5f_nb16_adapt<8>(row_w, row_sc, nbc, x_rot_proj, proj_stride_bc, s_slot, item.nb, s_lut, s_x, sg, lane, acc_lo, acc_hi); break;
+    case 9u:  tfq5f_nb16_adapt<9>(row_w, row_sc, nbc, x_rot_proj, proj_stride_bc, s_slot, item.nb, s_lut, s_x, sg, lane, acc_lo, acc_hi); break;
+    case 10u: tfq5f_nb16_adapt<10>(row_w, row_sc, nbc, x_rot_proj, proj_stride_bc, s_slot, item.nb, s_lut, s_x, sg, lane, acc_lo, acc_hi); break;
+    default: break;
+  }
+
+  threadgroup float* s_out = reinterpret_cast<threadgroup float*>(s_x);
+  const uint g = lane >> 2, t = lane & 3u;
+  if (t == 0u) {
+    TF5_UNROLL
+    for (uint r = 0u; r < 16u; ++r) {
+      if (r < item.nb) {
+        s_out[r * 128u + sg * 16u + g] = acc_lo[r];
+        s_out[r * 128u + sg * 16u + g + 8u] = acc_hi[r];
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint r = sg; r < item.nb; r += 8u) {
+    const uint c = lane * 4u;
+    *reinterpret_cast<device float4*>(sums + (ulong(s_slot[r]) * 2ul + up) * p.inter + br * 128u + c) =
+        *reinterpret_cast<const threadgroup float4*>(s_out + r * 128u + c);
+  }
+}
+
+// Expert-grouped NB<=16 exact FP32 down projection + inv-FWHT-128 + sv for prompt prefill chunks.
+[[max_total_threads_per_threadgroup(256)]]
+kernel void tf_tfq5_moe_down_nb16(
+    const device uint* words [[buffer(0)]], const device half* scales [[buffer(1)]],
+    const device half* su_sv [[buffer(2)]], const device TfTfq5ExpertMeta* metas [[buffer(3)]],
+    const device half* lut_f16 [[buffer(4)]], const device float4* act_rot [[buffer(5)]],
+    const device TfTfq5GroupItem* items [[buffer(6)]], const device uint* members [[buffer(7)]],
+    const device uint* ind_args [[buffer(8)]], device uchar* ey [[buffer(9)]],
+    constant TfTfq5MoeParams& p [[buffer(10)]],
+    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
+  const uint it = tg.y;
+  if (it >= ind_args[6]) return;
+  const TfTfq5GroupItem item = items[it];
+  if (item.eid < 0 || item.nb == 0u) return;
+
+  threadgroup half s_lut[2048];
+  threadgroup float4 s_x[16 * 32];
+  threadgroup uint s_slot[16], s_out_idx[16];
+  reinterpret_cast<threadgroup uint4*>(s_lut)[tid] = reinterpret_cast<const device uint4*>(lut_f16)[tid];
+  if (tid < item.nb) {
+    const uint sf = members[item.first + tid];
+    const uint row = sf / p.top_k, s = sf - row * p.top_k;
+    s_slot[tid] = sf;
+    s_out_idx[tid] = row * p.out_slot_stride + s;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint br = tg.x;
+  const TfTfq5ExpertMeta em = metas[item.eid];
+  const uint nbc = p.inter >> 7, rate = em.down_rate_x2;
+  const device uint* row_w = words + em.down_word_off + ulong(br) * nbc * (256ul * rate);
+  const device half* row_sc = scales + em.down_sc_off + ulong(br) * nbc;
+  const uint proj_stride_bc = nbc * 32u;
+
+  float acc_lo[16] = {}, acc_hi[16] = {};
+  switch (rate) {
+    case 3u:  tfq5f_nb16_adapt<3>(row_w, row_sc, nbc, act_rot, proj_stride_bc, s_slot, item.nb, s_lut, s_x, sg, lane, acc_lo, acc_hi); break;
+    case 4u:  tfq5f_nb16_adapt<4>(row_w, row_sc, nbc, act_rot, proj_stride_bc, s_slot, item.nb, s_lut, s_x, sg, lane, acc_lo, acc_hi); break;
+    case 5u:  tfq5f_nb16_adapt<5>(row_w, row_sc, nbc, act_rot, proj_stride_bc, s_slot, item.nb, s_lut, s_x, sg, lane, acc_lo, acc_hi); break;
+    case 6u:  tfq5f_nb16_adapt<6>(row_w, row_sc, nbc, act_rot, proj_stride_bc, s_slot, item.nb, s_lut, s_x, sg, lane, acc_lo, acc_hi); break;
+    case 7u:  tfq5f_nb16_adapt<7>(row_w, row_sc, nbc, act_rot, proj_stride_bc, s_slot, item.nb, s_lut, s_x, sg, lane, acc_lo, acc_hi); break;
+    case 8u:  tfq5f_nb16_adapt<8>(row_w, row_sc, nbc, act_rot, proj_stride_bc, s_slot, item.nb, s_lut, s_x, sg, lane, acc_lo, acc_hi); break;
+    case 9u:  tfq5f_nb16_adapt<9>(row_w, row_sc, nbc, act_rot, proj_stride_bc, s_slot, item.nb, s_lut, s_x, sg, lane, acc_lo, acc_hi); break;
+    case 10u: tfq5f_nb16_adapt<10>(row_w, row_sc, nbc, act_rot, proj_stride_bc, s_slot, item.nb, s_lut, s_x, sg, lane, acc_lo, acc_hi); break;
+    default: break;
+  }
+
+  threadgroup float* s_out = reinterpret_cast<threadgroup float*>(s_x);
+  const uint g = lane >> 2, t = lane & 3u;
+  if (t == 0u) {
+    TF5_UNROLL
+    for (uint r = 0u; r < 16u; ++r) {
+      if (r < item.nb) {
+        s_out[r * 128u + sg * 16u + g] = acc_lo[r];
+        s_out[r * 128u + sg * 16u + g + 8u] = acc_hi[r];
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint r = sg; r < item.nb; r += 8u) {
+    float4 vy = *reinterpret_cast<const threadgroup float4*>(s_out + r * 128u + lane * 4u);
+    tfq5m_fwht128_simd4(vy, lane);
+    const uint col = br * 128u + lane * 4u;
+    vy = tfq5m_mul_su(vy, su_sv, em.down_sv_off, col, (em.flags & 32u) != 0u);
+    tfq5m_store4(ey, ulong(s_out_idx[r]) * p.dims + col, vy, (p.flags >> 1) & 1u);
+  }
+}
